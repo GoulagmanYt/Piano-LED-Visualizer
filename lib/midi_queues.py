@@ -15,14 +15,16 @@ class MidiQueues:
         forward_maxlen=2048,
         scheduled_forward_maxlen=4096,
         websocket_publish_maxlen=512,
+        learning_maxlen=1024,
         reserved_noteoff_slots=None,
     ):
-        # MIDI-bearing queues are intentionally unbounded: dropping here loses
-        # musical state. The *_maxlen arguments remain accepted as capacity
-        # hints for older callers/tests, but only non-critical UI queues are
-        # bounded.
+        # Keep render and forwarding lossless. The local learning session
+        # owns its separate, bounded input history.
         self.live_visualizer_queue = deque()
         self.live_learning_queue = deque()
+        self._learning_input_since = None
+        self.learning_maxlen = max(1, learning_maxlen)
+        self.learning_generation = 0
         # Explicit Synthesia guide messages, independent of piano/playback.
         self.guide_queue = deque()
         self.learning_piano_queue = deque()
@@ -109,23 +111,46 @@ class MidiQueues:
                 "live",
                 reserve_slots=self.reserved_noteoff_slots,
             )
-            queued_learning = self.queue_with_policy(
-                self.live_learning_queue,
-                item,
-                "learning",
-                reserve_slots=self.reserved_noteoff_slots,
-                count_drops=False,
-            )
-            return queued_visualizer or queued_learning
+            self._enqueue_learning_input(item)
+            return queued_visualizer
 
     def enqueue_learning_piano(self, msg, timestamp=None):
         """Feed practice, recording and the separate physical-piano LED lane."""
         if timestamp is None:
             timestamp = time.perf_counter()
         with self._lock:
-            self.live_learning_queue.append((msg, timestamp))
+            self._enqueue_learning_input((msg, timestamp))
             self.learning_piano_queue.append((msg, timestamp))
         self.activity.set()
+
+    def set_learning_input(self, enabled):
+        """Cut over the local practice copy without touching other consumers."""
+        with self._lock:
+            self.live_learning_queue.clear()
+            self.learning_generation += 1
+            self._learning_input_since = time.perf_counter() if enabled else False
+
+    def _enqueue_learning_input(self, item):
+        # The producer already owns the fan-out lock. Legacy queue-only
+        # callers can still use the raw fan-out without opening a session.
+        since = self._learning_input_since
+        if since is False:
+            return
+        if since is not None:
+            message, timestamp = item
+            if getattr(message, "type", None) not in ("note_on", "note_off"):
+                return
+            if isinstance(timestamp, (int, float)) and timestamp < since:
+                return
+            if len(self.live_learning_queue) >= self.learning_maxlen:
+                self.live_learning_queue.clear()
+                self.learning_generation += 1
+                self._increment_drop("learning_overrun")
+        self.live_learning_queue.append(item)
+
+    def drain_learning_batch(self, max_messages):
+        with self._lock:
+            return self.learning_generation, self.drain_live_for_learning(max_messages)
 
     def enqueue_guide(self, msg, timestamp=None):
         """Queue an explicit guide message; None requests an immediate reset.
@@ -176,7 +201,7 @@ class MidiQueues:
         
         with self._lock:
             self.live_visualizer_queue.append(item)
-            self.live_learning_queue.append(item)
+            self._enqueue_learning_input(item)
             wake_forward = False
             if self.forwarding_enabled:
                 self.live_forward_queue.append(item_forward)
@@ -356,10 +381,12 @@ class MidiQueues:
     def drain_websocket(self, max_messages=None):
         return self.drain_queue(self.websocket_queue, max_messages=max_messages)
 
-    def discard_inactive(self, *, learning_active, live_active):
-        """Do not retain an unconsumed copy of every note for days."""
+    def discard_inactive(self, *, live_active, learning_active=True):
+        """Discard unused LED input and, for unmanaged callers, learning input."""
         if not learning_active:
-            self.live_learning_queue.clear()
+            with self._lock:
+                if self._learning_input_since is None:
+                    self.live_learning_queue.clear()
         if not live_active:
             self.live_visualizer_queue.clear()
 

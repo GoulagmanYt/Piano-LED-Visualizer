@@ -337,7 +337,6 @@ class VisualizerApp:
             self.check_activity_backlight(ledstrip, ledsettings, midiports, now_wall)
             self.check_color_mode(ledsettings)
             midiports.queues.discard_inactive(
-                learning_active=bool(ci.learning.is_started_midi),
                 live_active=not (ci.learning.is_started_midi or ci.saving.is_playing_midi),
             )
 

@@ -256,3 +256,31 @@ def test_source_replaced_during_parsing_does_not_poison_cache(player, song_path,
     player.load_midi("study.mid")
     assert player.loading == 4
     assert not (song_path.parent / "cache" / "study.mid.p").exists()
+
+
+
+def test_listen_and_session_cutovers_preserve_only_the_other_midi_copies(player, monkeypatch):
+    queues = player.midiports.queues
+    note = mido.Message("note_on", note=60)
+    wait = player._wait_or_stopped
+
+    def inspect_input(delay):
+        if delay == 1:
+            for _ in range(32):
+                queues.enqueue_all_live(note, is_note=True)
+            assert queues.snapshot_depths()["learning_input"] == 0
+            player.practice = 1
+            queues.enqueue_all_live(note, is_note=True)
+            queues.discard_inactive(learning_active=False, live_active=True)
+            assert queues.snapshot_depths()["learning_input"] == 1
+            player.practice = 2
+            assert queues.snapshot_depths()["learning_input"] == 0
+        return wait(delay)
+
+    monkeypatch.setattr(player, "_wait_or_stopped", inspect_input)
+    play(player, [mido.Message("note_on", note=60, channel=1)])
+    queues.enqueue_all_live(note, is_note=True)
+    assert queues.snapshot_depths()["learning_input"] == 0
+    assert len(queues.drain_live_for_visualizer()) == 34
+    assert len(queues.live_forward_queue) == 34
+    assert len(queues.websocket_publish_queue) == 34

@@ -71,7 +71,7 @@ class MIDIEventProcessor:
                 # must not accumulate and replay when practice mode ends.
                 queues = getattr(self.midiports, "queues", None)
                 if queues is not None:
-                    queues.discard_inactive(learning_active=False, live_active=False)
+                    queues.discard_inactive(live_active=False)
                 else:
                     self.midiports.midi_queue.clear()
                 self.midiports.midipending = self.midiports.websocket_midi_queue

@@ -1486,10 +1486,7 @@ def change_setting():
         return jsonify(success=True)
 
     if setting_name == "change_practice":
-        value = int(value)
-        app_state.learning.practice = value
-        app_state.learning.practice = clamp(app_state.learning.practice, 0,
-                                               len(app_state.learning.practiceList) - 1)
+        app_state.learning.practice = clamp(int(value), 0, len(app_state.learning.practiceList) - 1)
         # Update tempo for current song
         try:
             profile_id = getattr(app_state, 'current_profile_id', None)

@@ -70,6 +70,15 @@ def _extract_midi_note_velocity(msg):
     return note, int(msg.velocity)
 
 
+class _PracticeInput:
+    def __init__(self):
+        self.pressed = set()
+        self.scored = set()
+        self.generation = None
+        self.previous_targets = {}
+        self.previous_scored = set()
+
+
 class LearnMIDI:
     def __init__(self, usersettings, ledsettings, midiports, ledstrip):
         self.menu = None
@@ -77,6 +86,11 @@ class LearnMIDI:
         self.ledsettings = ledsettings
         self.midiports = midiports
         self.input_adapter = LearningInputAdapter(midiports.queues)
+        self.input_adapter.reset_session(False)
+        self._preview_key = None
+        self._preview_notes = []
+        self._preview_pixels = set()
+        self._preview_strip = None
         self.ledstrip = ledstrip
         self._learning_strip = None
         
@@ -85,7 +99,7 @@ class LearnMIDI:
         self.loading = 0
         self.songs_per_page = int(usersettings.get_setting_value("songs_per_page"))
         self.sort_by = usersettings.get_setting_value("sort_by")
-        self.practice = int(usersettings.get_setting_value("practice"))
+        self._practice = int(usersettings.get_setting_value("practice"))
         self.hands = int(usersettings.get_setting_value("hands"))
         self.mute_hand = int(usersettings.get_setting_value("mute_hand"))
         self.start_point = float(usersettings.get_setting_value("start_point"))
@@ -166,9 +180,19 @@ class LearnMIDI:
     def add_instance(self, menu):
         self.menu = menu
 
+    @property
+    def practice(self):
+        return self._practice
+
+    @practice.setter
+    def practice(self, value):
+        with self._state_lock:
+            if value != self._practice:
+                self.input_adapter.reset_session(self.is_started_midi and value in (0, 1))
+                self._practice = value
+
     def change_practice(self, value):
-        self.practice += value
-        self.practice = clamp(self.practice, 0, len(self.practiceList) - 1)
+        self.practice = clamp(self.practice + value, 0, len(self.practiceList) - 1)
         self.usersettings.change_setting_value("practice", self.practice)
 
     def change_hands(self, value):
@@ -203,6 +227,8 @@ class LearnMIDI:
             self.learning_state = "stopping"
             self.is_started_midi = False
             stop_event.set()
+            if hasattr(self, "input_adapter"):
+                self.input_adapter.reset_session(False)
             if hasattr(self, "pending_software_notes"):
                 self.pending_software_notes.clear()
             self.next_note_time = None
@@ -409,56 +435,59 @@ class LearnMIDI:
 
     # predict future notes in MIDI messages
     def predict_future_notes(self, starting_note, ending_note, notes_to_press):
-
         if self.show_future_notes != 1:
+            self._clear_learning_preview()
+            self._preview_key = None
+            self._preview_notes = []
             return
 
-        predicted_future_notes = []
-        current_note = starting_note
-        for msg in self.song_tracks[starting_note:ending_note]:
-            # Get time delay
-            tDelay = mido.tick2second(msg.time, self.ticks_per_beat, self.song_tempo * 100 / self.set_tempo)
+        starting_note, ending_note, _ = slice(starting_note, ending_note).indices(len(self.song_tracks))
+        hints_key = (
+            id(self.song_tracks), id(self.song_hands), starting_note, ending_note,
+            self.start_point, self.end_point, frozenset(notes_to_press), self.practice,
+            self.hands, tuple(self.hand_colorList[self.hand_colorR]),
+            tuple(self.hand_colorList[self.hand_colorL]),
+        )
+        if hints_key != self._preview_key:
+            self._clear_learning_preview()
+            hints = []
+            for index in range(starting_note, ending_note):
+                message = self.song_tracks[index]
+                if message.time > 0 and hints and self.practice == 0:
+                    break
+                hand = self._hand_for(index, message)
+                if (message.type == "note_on" and message.velocity > 0 and hand in (1, 2)
+                        and self.hands in (0, hand) and message.note not in notes_to_press):
+                    hints.append((message, hand))
+            self._preview_notes = hints
+            self._preview_key = hints_key
 
-            if tDelay > 0 and predicted_future_notes and self.practice == 0:
-                self.light_up_predicted_future_notes(predicted_future_notes)
-                return
-
-            hand = self._hand_for(current_note, msg)
-            if (msg.type == 'note_on' and msg.velocity > 0 and hand in (1, 2)
-                    and (self.hands == 0 or self.hands == hand)):
-                # make sure msg.note is not in notes_to_press list
-                if msg.note not in notes_to_press:
-                    predicted_future_notes.append((msg, hand))
-
-            current_note += 1
-        self.light_up_predicted_future_notes(predicted_future_notes)
+        # The layer can be wiped while the same target and hint list are active.
+        self.light_up_predicted_future_notes(self._preview_notes)
 
     def light_up_predicted_future_notes(self, notes):
-        dim = 10
-        for msg, hand in notes:
-            # Light-up LEDs with the notes to press
-            if not msg.is_meta:
-                # Calculate note position on the strip and display
-                if msg.type == 'note_on' or msg.type == 'note_off':
-                    note_position = get_note_position(msg.note, self.ledstrip, self.ledsettings)
-
-                    brightness = 0.5
-                    brightness /= dim
-                    red, green, blue = [0, 0, 0]
-                    if hand == 1:
-                        # red = int(self.hand_colorList[self.hand_colorR][0] * brightness)
-                        # green = int(self.hand_colorList[self.hand_colorR][1] * brightness)
-                        # blue = int(self.hand_colorList[self.hand_colorR][2] * brightness)
-                        red, green, blue = [int(c * brightness) for c in self.hand_colorList[self.hand_colorR]]
-                    if hand == 2:
-                        # red = int(self.hand_colorList[self.hand_colorL][0] * brightness)
-                        # green = int(self.hand_colorList[self.hand_colorL][1] * brightness)
-                        # blue = int(self.hand_colorList[self.hand_colorL][2] * brightness)
-                        red, green, blue = [int(c * brightness) for c in self.hand_colorList[self.hand_colorL]]
-
-                    self._output_strip.setPixelColor(note_position, Color(red, green, blue))
+        output = self._preview_strip if self._preview_strip is not None else self._output_strip
+        for message, hand in notes:
+            position = get_note_position(message.note, self.ledstrip, self.ledsettings)
+            color_index = self.hand_colorR if hand == 1 else self.hand_colorL
+            color = Color(*(int(component * 0.05) for component in self.hand_colorList[color_index]))
+            output.setPixelColor(position, color)
+            self._preview_pixels.add(position)
         if notes:
-            self._output_strip.show()
+            output.show()
+
+    def _clear_learning_preview(self):
+        if not self._preview_pixels:
+            return
+        output = self._preview_strip if self._preview_strip is not None else self._output_strip
+        if callable(getattr(type(output), "clearPixel", None)):
+            for position in self._preview_pixels:
+                output.clearPixel(position)
+        else:
+            for position in self._preview_pixels:
+                output.setPixelColor(position, Color(0, 0, 0))
+        self._preview_pixels.clear()
+        output.show()
 
     def handle_wrong_notes(self, wrong_notes, hand_hint_notesL, hand_hint_notesR):
 
@@ -521,7 +550,9 @@ class LearnMIDI:
                 self.stop_event = threading.Event()
             self.stop_event.clear()
             # Reserve the session before releasing the lock, including loading.
+            self.input_adapter.reset_session(self.practice in (0, 1))
             self.is_started_midi = True
+            self._preview_key = None
             self.t = threading.current_thread()
             self._learning_thread = self.t
             self.learning_state = "starting"
@@ -529,6 +560,8 @@ class LearnMIDI:
         try:
             strip = self.ledstrip.strip
             if callable(getattr(type(strip), "priority_view", None)):
+                self._preview_strip = strip.priority_view()
+                self._preview_strip.show()
                 self._learning_strip = strip.priority_view()
             self._run_learning()
         except Exception:
@@ -540,13 +573,19 @@ class LearnMIDI:
                 if self.learning_state != "stopping":
                     self.stop_learning()
             finally:
-                view = self._learning_strip
-                self._learning_strip = None
+                view, preview = self._learning_strip, self._preview_strip
+                self._learning_strip = self._preview_strip = None
+                self._preview_pixels.clear()
                 try:
-                    if view is not None:
-                        view.close()
+                    try:
+                        if preview is not None:
+                            preview.close()
+                    finally:
+                        if view is not None:
+                            view.close()
                 finally:
                     with self._state_lock:
+                        self.pending_software_notes.clear()
                         self.is_started_midi = False
                         self.learning_state = final_state
                         self._learning_thread = None
@@ -560,69 +599,110 @@ class LearnMIDI:
             "last_update": self.score_manager.get_last_score_update(),
         }))
 
-    def _await_learning_chord(self, targets, left_hints, right_hints, next_index, end_index):
-        """Match pitches while keeping input-channel releases independent.
-
-        Each physical pitch earns points once per expected chord. Timing uses
-        the input's perf_counter timestamp, independent of queue delay or UTC.
-        """
-        pressed = set()
-        scored = set()
+    def _await_learning_chord(self, targets, left_hints, right_hints, next_index, end_index, note_input):
+        """Latch a complete chord before consuming events for the next target."""
         self.next_note_time = min(target["due"] for target in targets.values())
         self.next_note_delay = 0
-        while self.is_started_midi and not self.awaiting_restart_loop:
-            wrong = []
-            for message, timestamp in self.input_adapter.drain_note_events():
+        while self.is_started_midi and self.practice == 0 and not self.awaiting_restart_loop:
+            if self._consume_learning_notes(targets, left_hints, right_hints, note_input, mode=0):
+                break
+            if self.practice != 0:
+                break
+            if self.awaiting_restart_loop or self._wait_or_stopped(0.001):
+                return
+            self.predict_future_notes(next_index, end_index, targets)
+
+        if not self.awaiting_restart_loop and not self._wait_or_stopped(0):
+            due = time.perf_counter()
+            for message in self.pending_software_notes:
+                if self._wait_or_stopped(0):
+                    break
+                self.midiports.schedule_rtp_message(message, due_time=due, source="learning")
+            self.pending_software_notes.clear()
+
+    def _consume_learning_notes(self, targets, left_hints, right_hints, note_input, *,
+                                mode, before=None, finishing=False):
+        # A mode change owns the cutover through admission, so an old reader
+        # can never take the first event from the newly admitted mode.
+        with self._state_lock:
+            if not self.is_started_midi or self.practice != mode:
+                return False
+            target_start = next(iter(targets.values()))["due"] if targets else math.inf
+            previous = note_input.previous_targets if mode == 1 else {}
+            previous_start = next(iter(previous.values()))["due"] if previous else math.inf
+            for message, event_time, generation in self.input_adapter.iter_note_events(
+                    before=before, finishing=finishing):
+                if note_input.generation != generation:
+                    note_input.pressed.clear()
+                    note_input.generation = generation
+
                 note, velocity = _extract_midi_note_velocity(message)
-                event_time = (float(timestamp) if isinstance(timestamp, (int, float))
-                              and math.isfinite(timestamp) else time.perf_counter())
-                if event_time < self.next_note_time:
-                    continue  # Input left over from before this chord was shown.
                 key = (getattr(message, "channel", 0), note)
                 if velocity == 0:
-                    pressed.discard(key)
-                    if note not in targets:
-                        wrong.append(message)
+                    note_input.pressed.discard(key)
+                    if (targets and note not in targets
+                            and not any(pitch == note for _, pitch in note_input.pressed)):
+                        self.handle_wrong_notes([message], left_hints, right_hints)
                     continue
-                if key in pressed:
+                if key in note_input.pressed:
                     continue
-                pressed.add(key)
-                if note not in targets:
-                    wrong.append(message)
-                    nearest = min(targets, key=lambda expected: abs(expected - note))
-                    target = targets[nearest]
+                note_input.pressed.add(key)
+
+                if event_time >= target_start:
+                    event_targets, scored = targets, note_input.scored
+                elif event_time >= previous_start:
+                    # A callback may publish just after the target boundary.
+                    event_targets, scored = previous, note_input.previous_scored
+                else:
+                    continue
+
+                if note not in event_targets:
+                    nearest = min(event_targets, key=lambda expected: abs(expected - note))
+                    target = event_targets[nearest]
                     for hand in target["hands"]:
                         mistakes = self.right_hand_mistakes if hand == 1 else self.left_hand_mistakes
                         mistakes.append(target["position"])
-                elif note not in scored:
-                    scored.add(note)
-                    target = targets[note]
-                    delay = event_time - target["due"]
-                    self.score_manager.add_score_for_correct_note(delay)
-                    for hand in target["hands"]:
-                        timing = self.right_hand_timing if hand == 1 else self.left_hand_timing
-                        timing.append((target["position"], delay))
-                        if abs(delay) >= self.score_manager.max_delay:
-                            if hand == 1:
-                                self.delay_countR += 1
-                            else:
-                                self.delay_countL += 1
-                    self._publish_score()
-            self.handle_wrong_notes(wrong, left_hints, right_hints)
-            if self.awaiting_restart_loop:
-                return False
-            if set(targets).issubset(note for _channel, note in pressed):
-                due = time.perf_counter()
-                for message in self.pending_software_notes:
-                    if self._wait_or_stopped(0):
-                        return False
-                    self.midiports.schedule_rtp_message(message, due_time=due, source="learning")
-                self.pending_software_notes.clear()
-                return True
-            if self._wait_or_stopped(0.001):
+                    self.handle_wrong_notes([message], left_hints, right_hints)
+                    if self.awaiting_restart_loop:
+                        break
+                else:
+                    self._score_learning_note(note, event_targets[note], event_time, scored)
+                    if (mode == 0 and targets.keys() <= scored
+                            and targets.keys() <= {pitch for _, pitch in note_input.pressed}):
+                        # The adapter retains the unassigned suffix, including releases.
+                        return True
+            return False
+
+    def _score_learning_note(self, note, target, event_time, scored):
+        if note in scored:
+            return
+        scored.add(note)
+        delay = event_time - target["due"]
+        self.score_manager.add_score_for_correct_note(delay)
+        for hand in target["hands"]:
+            timing = self.right_hand_timing if hand == 1 else self.left_hand_timing
+            timing.append((target["position"], delay))
+            if abs(delay) >= self.score_manager.max_delay:
+                if hand == 1:
+                    self.delay_countR += 1
+                else:
+                    self.delay_countL += 1
+        self._publish_score()
+
+    def _wait_for_learning_due(self, due, targets, left_hints, right_hints, note_input):
+        while self.practice == 1 and self.is_started_midi and not self.awaiting_restart_loop:
+            now = time.perf_counter()
+            if now >= due:
                 break
-            self.predict_future_notes(next_index, end_index, targets)
-        return False
+            before = min(due, math.nextafter(now, math.inf))
+            self._consume_learning_notes(targets, left_hints, right_hints, note_input, mode=1,
+                                         before=before)
+            if self.awaiting_restart_loop:
+                break
+            remaining = due - time.perf_counter()
+            if remaining > 0 and self._wait_or_stopped(min(0.005, remaining)):
+                return True
+        return self.awaiting_restart_loop or self._wait_or_stopped(max(0, due - time.perf_counter()))
 
     def _render_learning_note(self, message, hand, left_hints, right_hints, active):
         if message.type not in ("note_on", "note_off") or hand not in (1, 2):
@@ -657,9 +737,11 @@ class LearnMIDI:
         """Play same-tick groups, including meta events, on one musical clock."""
         start = int(self.start_point * len(self.song_tracks) / 100)
         end = int(self.end_point * len(self.song_tracks) / 100)
-        self.current_idx = sum(not msg.is_meta for msg in self.song_tracks[:start])
+        self.current_idx = 0
         tempo, position = 500000, 0.0
-        for message in self.song_tracks[:start]:
+        for index in range(start):
+            message = self.song_tracks[index]
+            self.current_idx += not message.is_meta
             position += mido.tick2second(message.time, self.ticks_per_beat, tempo)
             if message.type == "set_tempo":
                 tempo = message.tempo
@@ -676,28 +758,32 @@ class LearnMIDI:
         fastColorWipe(self._output_strip, True, self.ledsettings)
         due = time.perf_counter()
         targets, active = {}, {}
+        target_mode = None
+        note_input = _PracticeInput()
         left_hints, right_hints = [], []
         for group in groups:
-            if not self.is_started_midi:
+            if not self.is_started_midi or self.awaiting_restart_loop:
                 break
             delta = mido.tick2second(group[0][1].time, self.ticks_per_beat, tempo)
             delay = delta * 100 / self.set_tempo
-            if targets:
-                self._await_learning_chord(targets, left_hints, right_hints, group[0][0], end)
+            if target_mode == 0:
+                self._await_learning_chord(targets, left_hints, right_hints, group[0][0], end, note_input)
+                self._clear_learning_preview()
                 targets.clear()
+                target_mode = None
                 fastColorWipe(self._output_strip, True, self.ledsettings)
                 due = max(due, time.perf_counter() - delay)
                 left_hints.clear()
                 right_hints.clear()
-            if self.awaiting_restart_loop:
-                self.awaiting_restart_loop = False
-                return True
             due += delay
-            if self._wait_or_stopped(max(0, due - time.perf_counter())):
+            timed_targets = targets if target_mode == 1 else {}
+            if self._wait_for_learning_due(due, timed_targets, left_hints, right_hints, note_input):
                 break
+
             position += delta
             self.midiports.last_activity = time.time()
-            software = []
+            group_targets, software = {}, []
+            mode = self.practice
             for index, message in group:
                 if message.is_meta:
                     if message.type == "set_tempo":
@@ -708,28 +794,47 @@ class LearnMIDI:
                 self.current_idx += 1
                 hand = self._hand_for(index, message)
                 self._render_learning_note(message, hand, left_hints, right_hints, active)
-                selected = hand in (1, 2) and (self.hands == 0 or self.hands == hand)
-                if (self.practice == 0 and selected and message.type == "note_on"
+                selected = hand in (1, 2) and self.hands in (0, hand)
+                if (mode in (0, 1) and selected and message.type == "note_on"
                         and message.velocity > 0):
-                    target = targets.setdefault(message.note, {"hands": set(), "due": due,
-                                                               "position": position})
+                    target = group_targets.setdefault(message.note, {"hands": set(), "due": due,
+                                                                      "position": position})
                     target["hands"].add(hand)
-                if (self.practice == 2 or hand == 0
+                if (mode == 2 or hand == 0
                         or (self.hands == 1 and hand == 2 and self.mute_hand != 2)
                         or (self.hands == 2 and hand == 1 and self.mute_hand != 1)):
                     software.append(message)
             self._output_strip.show()
-            if targets:
+            if group_targets or mode != target_mode:
+                if mode == target_mode == 1:
+                    note_input.previous_targets = targets
+                    note_input.previous_scored = note_input.scored
+                else:
+                    note_input.previous_targets = {}
+                    note_input.previous_scored.clear()
+                targets, target_mode = group_targets, mode if group_targets else None
+                note_input.scored = set()
+            if target_mode == 0:
                 self.pending_software_notes.extend(software)
             else:
                 for message in software:
                     if self._wait_or_stopped(0):
                         break
                     self.midiports.schedule_rtp_message(message, due_time=due, source="learning")
-        if targets and self.is_started_midi:
-            self._await_learning_chord(targets, left_hints, right_hints, end, end)
+            if mode == 1:
+                # The next accompaniment group has already been submitted.
+                self._consume_learning_notes(targets, left_hints, right_hints, note_input, mode=1,
+                                             before=due, finishing=True)
+
+        if targets and self.is_started_midi and not self.awaiting_restart_loop:
+            if target_mode == 0:
+                self._await_learning_chord(targets, left_hints, right_hints, end, end, note_input)
+            elif target_mode == 1 and self.practice == 1:
+                self._consume_learning_notes(targets, left_hints, right_hints, note_input, mode=1,
+                                             before=math.nextafter(time.perf_counter(), math.inf), finishing=True)
         if self.awaiting_restart_loop:
             self.awaiting_restart_loop = False
+            self.pending_software_notes.clear()
             return True
         return False
 
@@ -830,6 +935,12 @@ class LearnMIDI:
                             }))
             except Exception as e:
                 logger.warning(f"Failed to update highscore: {e}")
+
+            if keep_looping:
+                with self._state_lock:
+                    keep_looping = self.is_started_midi
+                    if keep_looping:
+                        self.input_adapter.reset_session(self.practice in (0, 1))
 
             # Send session summary data
             if not keep_looping:
