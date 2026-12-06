@@ -338,17 +338,28 @@ class LearnMIDI:
             else:
                 self.song_binding = capture_song_binding(Path(songs_dir) / destination)
                 self.is_loaded_midi[destination] = True
+                self.loading = 4
 
     def load_midi(self, song_path, song_binding=None):
         with self._load_lock:
+            asynchronous = song_binding is not None
             try:
                 with catalog_lock, self._state_lock:
                     source = resolve_song_path(song_path, must_exist=True, allowed_extensions={"mid"})
-                    if song_binding is None:
-                        song_binding = capture_song_binding(source)
-                    else:
+                    if asynchronous:
                         validate_song_binding(source, song_binding)
+                    else:
+                        song_binding = capture_song_binding(source)
+                    previous_binding, previous_loading = self.song_binding, self.loading
                     self._load_initializing = True
+            except (OSError, ValueError) as error:
+                logger.warning("Cannot replace learning song: %s", error)
+                if not asynchronous:
+                    with self._state_lock:
+                        self.loading = 5
+                return
+
+            try:
                 self.stop_learning()
                 owner = self._learning_thread
                 if owner is threading.current_thread():
@@ -357,14 +368,27 @@ class LearnMIDI:
                     owner.join(timeout=2)
                     if owner.is_alive():
                         raise RuntimeError("Previous learning worker is still stopping")
-                self.loading = 1
+                self._set_load_progress(source, song_binding, 1)
                 self._load_midi(song_path, source, song_binding)
             except (OSError, RuntimeError, ValueError, EOFError) as error:
                 logger.warning("Cannot replace learning song: %s", error)
-                self.loading = 5
+                with catalog_lock, self._state_lock:
+                    if asynchronous:
+                        try:
+                            validate_song_binding(source, song_binding)
+                        except (OSError, SongFileError):
+                            if self.song_binding is previous_binding:
+                                self.loading = previous_loading
+                            return
+                    self.loading = 5
             finally:
                 with self._state_lock:
                     self._load_initializing = False
+
+    def _set_load_progress(self, source, song_binding, progress):
+        with catalog_lock, self._state_lock:
+            validate_song_binding(source, song_binding)
+            self.loading = progress
 
     def _load_midi(self, song_path, source, song_binding):
         data = load_learning_cache(song_path, source)
@@ -372,9 +396,9 @@ class LearnMIDI:
         if not cache_hit:
             logger.info("Learning cache not found")
             mid = mido.MidiFile(source, clip=True)
-            self.loading = 2
+            self._set_load_progress(source, song_binding, 2)
             tracks, hands = merge_learning_tracks(mid)
-            self.loading = 3
+            self._set_load_progress(source, song_binding, 3)
             data = {
                 "song_tempo": get_tempo(mid), "ticks_per_beat": mid.ticks_per_beat,
                 "song_tracks": tracks, "song_hands": hands, "notes_time": compute_notes_time(mid),
@@ -973,8 +997,10 @@ class LearnMIDI:
                         "color_r": f'rgb({color_r_rgb[0]}, {color_r_rgb[1]}, {color_r_rgb[2]})',
                         "color_l": f'rgb({color_l_rgb[0]}, {color_l_rgb[1]}, {color_l_rgb[2]})'
                     }
-                    self.socket_send.append(json.dumps(summary_data))
-                    score_logger.info(f"Sent session summary (length: {len(json.dumps(summary_data))})") # Log length for debugging if needed
+                    if self.socket_send.append_learning_summary(summary_data):
+                        score_logger.info("Queued learning session summary")
+                    else:
+                        score_logger.warning("Learning session summary exceeded its delivery budget")
                 except Exception as e:
                     score_logger.error(f"Error preparing/sending session summary: {e}")
     def convert_midi_to_abc(self, midi_file):

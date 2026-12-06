@@ -27,20 +27,23 @@ GUARDED_PATH_PREFIXES = ("/api/", "/upload")
 
 
 def is_cross_site_request(req):
-    """True when the browser reports that `req` was triggered by another site."""
+    """True when the browser reports a foreign origin or an invalid source."""
     fetch_site = req.headers.get("Sec-Fetch-Site")
-    if fetch_site in ("same-origin", "none"):
-        return False
     if fetch_site == "cross-site":
         return True
-    # "same-site" (another port on this host), an unknown value, or an older
-    # browser without Fetch Metadata: fall back to Origin / Referer.
-    origin = req.headers.get("Origin") or req.headers.get("Referer")
-    if not origin:
+    origin = req.headers.get("Origin")
+    if origin is None:
+        if fetch_site in ("same-origin", "none"):
+            return False
+        # Older browsers rely on Referer when they omit Origin.
+        origin = req.headers.get("Referer")
+    if origin is None:
         return False
-    if origin == "null":
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
         return True
-    return urlsplit(origin).netloc != req.host
+    return parsed.scheme not in ("http", "https") or parsed.netloc != req.host
 
 
 @webinterface.before_request

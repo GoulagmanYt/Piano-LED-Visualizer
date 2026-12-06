@@ -568,6 +568,16 @@ def check_downgrade_copy(staging: Path, prepared: Path, entries: dict) -> None:
     reconcile_backup(staging, prepared, entries)
     try:
         interpreter = prepare_probe_python(staging)
+        # Some compatible-era releases only parsed the XML in their probe.
+        # Invoke their runtime reader independently on the original copy.
+        if (staging / "config/sequences.xml").is_file():
+            sequence_probe = """import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()))
+from lib import sequence_store
+sequence_store.read().names()
+"""
+            run([str(interpreter), "-I", "-c", sequence_probe], cwd=staging)
         run([str(interpreter), "-I", str(script), "--check-compatibility"], cwd=staging)
     except UpdateError as error:
         raise UpdateError(f"Downgrade compatibility could not be verified: {error}") from error
@@ -608,6 +618,7 @@ def verify_profile_compatibility(database: Path, songs: Path) -> None:
 def verify_data_compatibility(project_dir: Path) -> None:
     # This runs inside the target worktree with its interpreter and libraries.
     from mido import MidiFile
+    from lib import sequence_store
     from lib.usersettings import UserSettings
 
     settings = project_dir / "config/settings.xml"
@@ -633,7 +644,10 @@ def verify_data_compatibility(project_dir: Path) -> None:
                 MidiFile(str(path), clip=True)
     sequences = project_dir / "config/sequences.xml"
     if sequences.is_file():
-        ET.parse(sequences)
+        try:
+            sequence_store.read(sequences).names()
+        except sequence_store.SequenceFileError as error:
+            raise UpdateError(f"The target cannot read the current sequences: {error}") from error
     for path in (project_dir / "profiles.db", project_dir / "data/profiles.db"):
         if path.is_file():
             verify_profile_compatibility(path, project_dir / "Songs")

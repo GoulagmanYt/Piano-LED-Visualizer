@@ -5,7 +5,7 @@ import random
 
 def workload(profile='chords', *, chords=2000, interval=.020, rate=100,
              duration=30, seed=1):
-    if (profile not in ('chords', 'poisson', 'isolated') or chords < 1
+    if (profile not in ('chords', 'poisson', 'isolated', 'idle') or chords < 1
             or any(not math.isfinite(x) or x <= 0 for x in (interval, rate, duration))):
         raise ValueError('Invalid benchmark profile or workload parameters')
     if profile == 'chords':
@@ -24,7 +24,7 @@ def workload(profile='chords', *, chords=2000, interval=.020, rate=100,
             yield offset, [0x90, 60, 90]
             yield offset + .1, [0x80, 60, 0]
             offset += 1.5
-    else:
+    elif profile == 'poisson':
         rng = random.Random(seed)
         active = set()
         offset = 0.0

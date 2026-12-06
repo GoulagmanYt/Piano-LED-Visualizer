@@ -13,7 +13,7 @@ from lib.activation_guard import startup_writes_allowed, validation_active
 from lib.argument_parser import ArgumentParser
 from lib.profile_manager import ProfileManager
 from lib.song_file_security import SongFileError
-from lib.song_rename import catalog_lock, recover_song_rename
+from lib.song_rename import recover_song_rename
 from webinterface import app_state
 from webinterface.views_api import _migrate_legacy_colon_song_files
 from lib.component_initializer import ComponentInitializer
@@ -297,12 +297,11 @@ class VisualizerApp:
                 setattr(self, name, None)
 
     def _initialize_catalog(self):
-        with catalog_lock:
-            try:
-                recover_song_rename(Path("Songs"), app_state.profile_manager)
-                _migrate_legacy_colon_song_files(Path("Songs"), app_state.profile_manager)
-            except (SongFileError, OSError) as error:
-                logger.warning("Song catalog requires attention: %s", error)
+        try:
+            recover_song_rename(Path("Songs"), app_state.profile_manager)
+            _migrate_legacy_colon_song_files(Path("Songs"), app_state.profile_manager)
+        except (SongFileError, OSError) as error:
+            logger.warning("Song catalog requires attention: %s", error)
 
     def run(self):
         import gc

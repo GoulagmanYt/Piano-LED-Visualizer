@@ -69,6 +69,39 @@ def test_shutdown_reports_release_only_after_all_cleanups_succeed(shutdown_app):
     logger.warning.assert_not_called()
 
 
+def test_candidate_recovers_catalog_before_starting_midi_and_websocket(shutdown_app, monkeypatch, tmp_path):
+    app, _gpio, _logger = shutdown_app
+    module = sys.modules["visualizer"]
+    marker = tmp_path / ".plv-update-validation.json"
+    marker.touch()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module.app_state, "runtime_ready", False)
+    monkeypatch.setattr("gc.set_threshold", lambda *_: None)
+    calls = []
+
+    def finish_validation(_timeout):
+        assert calls == []
+        marker.unlink()
+        calls.append("validation finished")
+        return False
+
+    def start_websocket():
+        calls.append("websocket")
+        app.stop_event.set()
+
+    monkeypatch.setattr(app.stop_event, "wait", finish_validation)
+    app._initialize_catalog = lambda: calls.append("catalog")
+    app.ci.start_background_workers = lambda: calls.append("MIDI")
+    app.ci.platform = object()
+    app.ci.midiports.queues = SimpleNamespace(activity=threading.Event())
+    app.runtime_diagnostics = Mock()
+    app.web_interface_manager = SimpleNamespace(start_websocket=start_websocket)
+    app.run()
+    app._housekeeping_thread.join(2)
+
+    assert calls == ["validation finished", "catalog", "MIDI", "websocket"]
+
+
 @pytest.mark.parametrize('midi,fade,pending,tick,mode,expected_wait', [
     (0, True, False, False, 'Fading', .008), (1, True, False, False, 'Fading', .002),
     (0, False, False, False, 'Normal', .025), (0, True, True, False, 'Fading', None),

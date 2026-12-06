@@ -1,6 +1,7 @@
 from contextlib import closing
 import io
 import json
+from pathlib import Path
 import sqlite3
 import subprocess
 import sys
@@ -46,9 +47,12 @@ def create_update_fixture(tmp_path, compatibility_probe=False):
     source = tmp_path / "source"
     init_repo(source)
     if compatibility_probe:
+        from lib import sequence_store
+
         scripts = source / "scripts"
         scripts.mkdir()
         (source / "lib/activation_guard.py").write_text("# Guard supported by this test release\n")
+        (source / "lib/sequence_store.py").write_bytes(Path(sequence_store.__file__).read_bytes())
         (scripts / "reliable_update.py").write_text(
             "from pathlib import Path\n"
             "import sqlite3\n"
@@ -95,6 +99,22 @@ def isolate_system_commands(monkeypatch):
 
     monkeypatch.setattr(reliable_update, "run", fake_run)
     monkeypatch.setattr(reliable_update, "install_requirements", lambda requirements: None)
+
+
+@pytest.mark.parametrize("elements, compatible", [
+    ("<sequence_1/><sequence_2/>", True),
+    ("<sequence_2/>", False),
+])
+def test_downgrade_checks_sequences_with_runtime_reader(tmp_path, elements, compatible):
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "sequences.xml").write_text(f"<sequences>{elements}</sequences>", encoding="utf-8")
+
+    if compatible:
+        reliable_update.verify_data_compatibility(tmp_path)
+    else:
+        with pytest.raises(reliable_update.UpdateError, match="Invalid sequence numbering"):
+            reliable_update.verify_data_compatibility(tmp_path)
 
 
 def test_activation_marker_fails_closed(tmp_path):
@@ -400,8 +420,9 @@ def test_rollback_leaves_candidate_and_snapshot_when_writers_cannot_be_stopped(t
     assert "def recover_activation(" in recovery.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("compatible", [True, False])
-def test_planned_downgrade_checks_copy_and_preserves_post_activation_changes(tmp_path, monkeypatch, compatible):
+@pytest.mark.parametrize(("profile_compatible", "sequences_compatible"), [(True, True), (False, True), (True, False)])
+def test_planned_downgrade_checks_copy_and_preserves_post_activation_changes(
+        tmp_path, monkeypatch, profile_compatible, sequences_compatible):
     project, remote, previous, target = create_update_fixture(tmp_path, compatibility_probe=True)
     isolate_system_commands(monkeypatch)
     monkeypatch.setattr(reliable_update, "wait_for_health", lambda project_dir: True)
@@ -421,10 +442,13 @@ def test_planned_downgrade_checks_copy_and_preserves_post_activation_changes(tmp
     renamed = songs / "renamed.mid"
     original.rename(renamed)
     with closing(sqlite3.connect(profile)) as db, db:
-        db.execute("UPDATE profile SET song='renamed.mid', tempo=?", (81 if compatible else 77,))
+        db.execute("UPDATE profile SET song='renamed.mid', tempo=?", (81 if profile_compatible else 77,))
+    sequences = project / "config/sequences.xml"
+    sequence_text = "<sequences><sequence_1/></sequences>" if sequences_compatible else "<sequences><sequence_2/></sequences>"
+    sequences.write_text(sequence_text, encoding="utf-8")
     current_profile = profile.read_bytes()
     status = reliable_update.StatusWriter(tmp_path / "state/status.json")
-    if compatible:
+    if profile_compatible and sequences_compatible:
         assert reliable_update.perform_update(project, status, backup_dir, str(remote), "master", downgrade=previous) == 0
         assert git(project, "rev-parse", "HEAD") == previous
     else:
@@ -436,6 +460,7 @@ def test_planned_downgrade_checks_copy_and_preserves_post_activation_changes(tmp
     assert not original.exists()
     assert not (songs / "probe-only.mid").exists()
     assert profile.read_bytes() == current_profile
+    assert sequences.read_text(encoding="utf-8") == sequence_text
 
 
 def test_install_requirements_uses_running_virtualenv_without_system_override(tmp_path, monkeypatch):

@@ -352,6 +352,120 @@ def test_binding_expires_after_the_same_file_moves_away_and_back(catalog):
     assert error.value.status_code == 409
 
 
+def test_rename_rejects_replaced_binding_after_hashing_without_blocking_catalog(catalog, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from lib import song_rename
+
+    songs, manager = catalog
+    source = songs / "Suite_main.mid"
+    digest_started, finish = Event(), Event()
+    file_identity = song_rename._file_identity
+
+    def slow_identity(path, *args):
+        identity = file_identity(path, *args)
+        if path == source and not digest_started.is_set():
+            digest_started.set()
+            assert finish.wait(5)
+        return identity
+
+    def replace_bound_song():
+        with song_rename.catalog_lock:
+            source.write_bytes(b"replacement song")
+            return song_rename.capture_song_binding(source)
+
+    monkeypatch.setattr(song_rename, "_file_identity", slow_identity)
+    before = _rows(manager)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        rename = workers.submit(song_rename.rename_song, source.name, "Renamed.mid", songs, manager)
+        try:
+            assert digest_started.wait(5)
+            replacement = workers.submit(replace_bound_song)
+            assert replacement.result(timeout=2).path == source
+        finally:
+            finish.set()
+        with pytest.raises(SongFileError) as error:
+            rename.result(timeout=5)
+
+    assert error.value.status_code == 409
+    assert _contents(songs) == {**ORIGINAL_FILES, source.name: b"replacement song"}
+    assert _rows(manager) == before
+    assert not song_rename.intent_path(songs).exists()
+
+
+def test_recovery_rechecks_verified_files_after_hashing_without_blocking_catalog(catalog, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from lib import song_rename
+
+    songs, manager = catalog
+    _interrupt_rename(songs, manager, "prepared")
+    source = songs / "Suite_main.mid"
+    digest_started, finish = Event(), Event()
+    file_identity = song_rename._file_identity
+
+    def slow_identity(path, *args):
+        identity = file_identity(path, *args)
+        if path == source:
+            digest_started.set()
+            assert finish.wait(5)
+        return identity
+
+    def repair_song_file():
+        with song_rename.catalog_lock:
+            source.write_bytes(b"replacement song")
+
+    monkeypatch.setattr(song_rename, "_file_identity", slow_identity)
+    before = _rows(manager)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        recovery = workers.submit(song_rename.recover_song_rename, songs, manager)
+        try:
+            assert digest_started.wait(5)
+            workers.submit(repair_song_file).result(timeout=2)
+        finally:
+            finish.set()
+        with pytest.raises(SongFileError) as error:
+            recovery.result(timeout=5)
+
+    assert error.value.status_code == 503
+    assert _contents(songs) == {**ORIGINAL_FILES, source.name: b"replacement song"}
+    assert _rows(manager) == before
+    assert song_rename.intent_path(songs).is_file()
+
+
+def test_rename_verifies_bundle_members_sharing_an_inode(catalog, monkeypatch):
+    from lib import song_rename
+
+    songs, manager = catalog
+    main = songs / "Suite_main.mid"
+    left = songs / "Suite_left.mid"
+    left.unlink()
+    os.link(main, left)
+    metadata = song_rename._metadata
+    inode = metadata(main.lstat())[:2]
+    moved = song_rename._move_noreplace
+    shared_ctime = 1
+
+    def simulate_linux_ctime(info):
+        state = metadata(info)
+        return (*state[:4], shared_ctime) if state[:2] == inode else state
+
+    def move_with_inode_ctime_update(source, destination):
+        nonlocal shared_ctime
+        moved(source, destination)
+        if metadata(destination.lstat())[:2] == inode:
+            shared_ctime += 1
+
+    monkeypatch.setattr(song_rename, "_metadata", simulate_linux_ctime)
+    monkeypatch.setattr(song_rename, "_move_noreplace", move_with_inode_ctime_update)
+    song_rename.rename_song(main.name, "Renamed.mid", songs, manager)
+    assert not song_rename.intent_path(songs).exists()
+    assert os.path.samefile(songs / "Renamed_main.mid", songs / "Renamed_left.mid")
+    assert manager.get_highscores(1)["Renamed_left.mid"] == 81
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows cannot create filenames with colons")
 def test_legacy_colon_bundle_keeps_each_track_suffix(tmp_path):
     from lib.song_rename import rename_song

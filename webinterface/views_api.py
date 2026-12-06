@@ -39,6 +39,7 @@ import datetime
 import os
 import math
 from zipfile import ZipFile
+from uuid import uuid4
 import json
 import ast
 import re
@@ -48,7 +49,8 @@ from lib.led_power import POWER_DEFAULTS, estimate_led_power, parse_power_settin
 from lib.song_listing import list_songs_page
 from lib.activation_guard import MutationBlockedError
 from lib.song_rename import (
-    capture_song_binding, catalog_lock, rename_song, require_catalog_writable, validate_song_binding,
+    capture_song_binding, catalog_lock, move_file_noreplace, rename_song,
+    require_catalog_writable, validate_song_binding,
 )
 from flask import abort
 from lib.song_file_security import (
@@ -108,14 +110,44 @@ def _song_error(error, status_code=None, **extra):
 def _delete_song_cache_if_exists(song_name):
     name = validate_song_filename(song_name, allowed_extensions={"mid"})
     cache_dir = Path(SONGS_DIR) / "cache"
-    if not cache_dir.is_symlink():
-        (cache_dir / f"{name}.p").unlink(missing_ok=True)
+    try:
+        if not cache_dir.is_symlink():
+            (cache_dir / f"{name}.p").unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning("Could not remove the cache for %s: %s", name, error)
 
 
-def _sidecar_paths(song_name):
-    song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=False, allowed_extensions={"mid"})
+def _sidecar_paths(song_path):
     for extension in SHEET_MUSIC_EXTENSIONS:
         yield song_path.with_suffix(extension)
+
+
+def _resolve_sheet_music(path):
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(Path(SONGS_DIR).resolve())
+        if resolved.is_file():
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _stage_song_removal(paths):
+    staged = []
+    try:
+        for path in paths:
+            target = path.with_name(f".song-delete-{uuid4().hex}")
+            move_file_noreplace(path, target)
+            staged.append((path, target))
+    except OSError:
+        for path, target in reversed(staged):
+            try:
+                move_file_noreplace(target, path)
+            except OSError as error:
+                logger.error("Could not restore %s from %s: %s", path, target, error)
+        raise
+    return [target for _, target in staged]
 
 
 def _migrate_legacy_colon_song_files(base_dir=SONGS_DIR, profiles=None):
@@ -133,17 +165,17 @@ def _migrate_legacy_colon_song_files(base_dir=SONGS_DIR, profiles=None):
             *((main, True) for main in mains),
             *((entry, False) for entry in entries if not entry.name.startswith(prefixes)),
         ]
-        for entry, grouped in candidates:
-            if (":" not in entry.name or entry.suffix.lower() not in (".mid", *SHEET_MUSIC_EXTENSIONS)
-                    or not entry.is_file()):
-                continue
-            clean_name = entry.name.replace(":", "-")
-            try:
-                rename_song(entry.name, clean_name, base_path, profiles, grouped=grouped, legacy=True)
-            except SongFileError as error:
-                if error.status_code != 409:
-                    raise
-                logger.warning("Legacy song name retained: %s", error)
+    for entry, grouped in candidates:
+        if (":" not in entry.name or entry.suffix.lower() not in (".mid", *SHEET_MUSIC_EXTENSIONS)
+                or not entry.is_file()):
+            continue
+        clean_name = entry.name.replace(":", "-")
+        try:
+            rename_song(entry.name, clean_name, base_path, profiles, grouped=grouped, legacy=True)
+        except SongFileError as error:
+            if error.status_code != 409:
+                raise
+            logger.warning("Legacy song name retained: %s", error)
 
 
 def _assert_catalog_idle(renames):
@@ -1105,16 +1137,24 @@ def change_setting():
                 song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True,
                                               allowed_extensions={"mid"})
                 paths = (bundle_member_paths(song_name, base_dir=SONGS_DIR) if is_bundle_main(song_name)
-                         else [song_path, *(path for path in _sidecar_paths(song_name) if path.exists())])
+                         else [song_path, *(path for path in _sidecar_paths(song_path)
+                                            if not path.is_symlink() and path.is_file())])
                 removed = dict.fromkeys(path.name for path in paths if path.suffix.lower() == ".mid")
                 _assert_catalog_idle(removed)
-                for path in paths:
-                    path.unlink()
-                    if path.name in removed:
-                        _delete_song_cache_if_exists(path.name)
+                staged = _stage_song_removal(paths)
+                for name in removed:
+                    _delete_song_cache_if_exists(name)
                 _rebind_catalog_song(removed)
         except SongFileError as error:
             return _song_error(error, reload_songs=True)
+        except OSError as error:
+            logger.warning("Unable to remove song: %s", error)
+            return _song_error("Unable to remove song", 503, reload_songs=True)
+        for path in staged:
+            try:
+                path.unlink()
+            except OSError as error:
+                logger.warning("Could not discard staged song file %s: %s", path, error)
         return jsonify(success=True, reload_songs=True)
 
     if setting_name == "download_song":
@@ -1151,17 +1191,19 @@ def change_setting():
         except SongFileError as e:
             return _song_error(e)
 
-        for sidecar in _sidecar_paths(song_name):
-            if sidecar.exists():
-                return send_file(str(sidecar), mimetype='application/x-csv', download_name=sidecar.name, as_attachment=True)
+        for sidecar in _sidecar_paths(song_path):
+            resolved = _resolve_sheet_music(sidecar)
+            if resolved is not None:
+                return send_file(str(resolved), mimetype='application/x-csv', download_name=sidecar.name, as_attachment=True)
 
         try:
             app_state.learning.convert_midi_to_abc(song_name)
         except Exception as e:
             logger.warning("Converting failed: %s", e)
         abc_path = song_path.with_suffix(".abc")
-        if abc_path.exists():
-            return send_file(str(abc_path), mimetype='application/x-csv', download_name=abc_path.name, as_attachment=True)
+        resolved = _resolve_sheet_music(abc_path)
+        if resolved is not None:
+            return send_file(str(resolved), mimetype='application/x-csv', download_name=abc_path.name, as_attachment=True)
         return _song_error(SongFileError("sheet music not found", status_code=404))
 
     if setting_name == "start_midi_play":

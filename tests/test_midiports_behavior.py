@@ -28,6 +28,24 @@ class DummyPort:
         pass
 
 
+def test_candidate_midi_ports_can_be_deferred_until_catalog_recovery(monkeypatch, tmp_path):
+    marker = tmp_path / ".plv-update-validation.json"
+    marker.touch()
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr("lib.midiports._get_cached_input_names", lambda: calls.append("scan"))
+    monkeypatch.setattr(MidiPorts, "setup_ports", lambda self: calls.append("open"))
+    monkeypatch.setattr(MidiPorts, "start_background_workers", lambda self: calls.append("workers"))
+
+    ports = MidiPorts(DummySettings({}), defer_start=True)
+    assert calls == []
+
+    marker.unlink()
+    calls.append("catalog recovered")
+    ports.open_ports_and_start()
+    assert calls == ["catalog recovered", "scan", "open", "workers"]
+
+
 @pytest.fixture
 def websocket_midiports(monkeypatch):
     monkeypatch.setenv("PLV_RUNTIME_DIAGNOSTICS", "1")

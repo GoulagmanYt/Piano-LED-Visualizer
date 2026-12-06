@@ -43,6 +43,7 @@ def configure_benchmark(module, monkeypatch, failure):
     )
     strip = Mock()
     strip.getPixels.return_value = []
+    strip.getBrightness.return_value = 12
     app = SimpleNamespace(
         stop_event=threading.Event(), color_mode=SimpleNamespace(MidiEvent=Mock()),
         runtime_diagnostics=SimpleNamespace(snapshot=lambda: {'counters': {}}),
@@ -63,11 +64,22 @@ def configure_benchmark(module, monkeypatch, failure):
     monkeypatch.setattr(module, 'open_midi_input', lambda *args, **kwargs: (fail('input') or Mock()))
     monkeypatch.setattr(module.mido, 'get_output_names', lambda: ['PLV-maintenance-benchmark'])
     monkeypatch.setattr(module.mido, 'open_output', lambda *args: (fail('output') or output))
-    monkeypatch.setattr(module.psutil, 'Process', Mock())
+    process = SimpleNamespace(cpu_percent=lambda: 17.0,
+                              cpu_times=lambda: SimpleNamespace(user=1.5, system=.25),
+                              memory_info=lambda: SimpleNamespace(rss=1024))
+    monkeypatch.setattr(module.psutil, 'Process', lambda: process)
+    monkeypatch.setattr(module.psutil, 'process_iter', lambda **kwargs: [])
+    monkeypatch.setattr(module.psutil, 'cpu_percent', lambda: 23.0)
+    monkeypatch.setattr(module.subprocess, 'check_output',
+                        lambda args, **kwargs: 'baseline-commit\n' if 'rev-parse' in args else '')
     monkeypatch.setattr(module.threading, 'Thread', lambda **kwargs: worker)
     monkeypatch.setattr(module.os, 'sched_getaffinity', lambda pid: {0}, raising=False)
-    monkeypatch.setattr(module, 'Path', lambda path: SimpleNamespace(
-        read_text=lambda: (fail('proc') or 'clients')))
+    def test_path(path):
+        if path == '/proc/asound/seq/clients':
+            return SimpleNamespace(read_text=lambda: (fail('proc') or 'clients'))
+        return Path(path)
+
+    monkeypatch.setattr(module, 'Path', test_path)
     monkeypatch.delenv('PLV_BENCHMARK_PROFILE', raising=False)
     monkeypatch.setenv('PLV_BENCHMARK_STALLS', '0')
     return app, output, worker, events
@@ -175,9 +187,9 @@ def test_profile_write_failure_still_closes_output_and_app(benchmark, monkeypatc
     assert app.stop_event.is_set()
 
 
-@pytest.mark.parametrize('drop_last', [False, True])
+@pytest.mark.parametrize('profile,drop_last', [('chords', False), ('chords', True), ('idle', False)])
 def test_external_source_schedule_and_actual_emission_hash_are_both_checked(
-        benchmark, monkeypatch, capsys, drop_last):
+        benchmark, monkeypatch, capsys, profile, drop_last):
     import mido
 
     from lib.benchmark_workload import transmit
@@ -185,9 +197,24 @@ def test_external_source_schedule_and_actual_emission_hash_are_both_checked(
 
     app, output, worker, _events = configure_benchmark(benchmark, monkeypatch, None)
     monkeypatch.setenv('PLV_BENCHMARK_CHORDS', '1')
-    monkeypatch.setattr(benchmark, 'SOURCE_CPUS', [0, 1])
+    monkeypatch.setenv('PLV_BENCHMARK_WORKLOAD', profile)
+    monkeypatch.setenv('PLV_BENCHMARK_DURATION', '1.125')
+    monkeypatch.setattr(benchmark, 'SOURCE_CPUS', [0] if profile == 'idle' else [0, 1])
+    daemon = SimpleNamespace(
+        info={'name': 'rtpmidid'}, pid=77, is_running=lambda: True,
+        cpu_times=lambda: SimpleNamespace(user=1.0, system=.5),
+        memory_info=lambda: SimpleNamespace(rss=512),
+    )
+    monkeypatch.setattr(benchmark.psutil, 'process_iter', lambda **kwargs: [daemon])
     monkeypatch.setattr(benchmark, 'MidiPipelineProbe', MidiPipelineProbe)
-    app.stop_event.wait = Mock(return_value=False)
+    clock = [100.0]
+    monkeypatch.setattr(benchmark.time, 'perf_counter', lambda: clock[0])
+
+    def wait(seconds):
+        clock[0] += seconds
+        return False
+
+    app.stop_event.wait = Mock(side_effect=wait)
     app.ci.ledstrip.strip.numPixels.return_value = 8
     app.ci.ledstrip.keylist_sustained = [0]
     processed = [0]
@@ -214,16 +241,22 @@ def test_external_source_schedule_and_actual_emission_hash_are_both_checked(
 
     class Source:
         def __init__(self, *args, **kwargs):
+            assert profile != 'idle'
             self.stdin = io.StringIO()
             self.stdout = io.StringIO('READY\n')
             self.returncode = None
             self.result = None
+            self.epoch = None
 
         def communicate(self, input=None, timeout=None):
+            if self.epoch is None:
+                self.epoch = float(input)
+                clock[0] += timeout
+                raise benchmark.subprocess.TimeoutExpired('benchmark_source', timeout)
             if self.result is None:
                 config = json.loads(self.stdin.getvalue())
                 assert config['cpu'] == 1
-                now = [float(input)]
+                now = [self.epoch]
                 index = [0]
 
                 def deliver(data):
@@ -255,8 +288,74 @@ def test_external_source_schedule_and_actual_emission_hash_are_both_checked(
         benchmark.main()
     report_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith('BENCHMARK_JSON='))
     report = json.loads(report_line.split('=', 1)[1])
-    assert report['sent'] == 26
-    assert report['received'] == (25 if drop_last else 26)
+    assert report['sent'] == (0 if profile == 'idle' else 26)
+    assert report['received'] == (0 if profile == 'idle' else (25 if drop_last else 26))
     assert bool(report['errors']) == drop_last
     assert report['pipeline']['lossless'] is not drop_last
+    assert report['revision'] == 'baseline-commit'
+    assert report['workload']['profile'] == profile
+    assert report['settings']['led_brightness'] == 12
+    first, *_, last = report['samples']
+    assert first['phase'] == 'start'
+    assert last['phase'] == ('end' if profile == 'idle' else 'drain')
+    assert first['interval_s'] is None
+    assert last['monotonic_at_s'] >= first['monotonic_at_s']
+    assert last['cpu_time_s'] == 1.75
+    assert last['rss_bytes'] == 1024
+    assert last['system_cpu_percent'] == 23
+    assert last['rtpmidid'] == [{'pid': 77, 'cpu_time_s': 1.5, 'rss_bytes': 512}]
+    phases = [sample['phase'] for sample in report['samples']]
+    if profile == 'idle':
+        assert report['source'] == {}
+        assert output.send.call_count == 4  # Warm-up only.
+        assert phases == ['start', 'workload', 'end']
+        assert last['elapsed_s'] == 1.125
+    else:
+        assert phases == ['start', 'workload', 'end', 'drain']
+        assert report['samples'][1]['interval_s'] == 1.0
     app.shutdown.assert_called_once()
+
+
+def test_sample_exposes_fresh_queue_depth_and_age_and_independent_frame_counts(benchmark, monkeypatch):
+    port_diagnostics = {
+        'enabled': True,
+        'queues': {'live_forward': {'current_depth': 4, 'current_oldest_age_ms': 8.5}},
+        'counters': {'led_frame_submissions': 12, 'hardware_frames': 9, 'strip_show_calls': 20},
+    }
+    reads = []
+
+    def get_runtime_diagnostics():
+        reads.append(True)
+        return port_diagnostics
+
+    ports = SimpleNamespace(get_runtime_diagnostics=get_runtime_diagnostics)
+    process = SimpleNamespace(cpu_percent=lambda: 37, cpu_times=lambda: SimpleNamespace(user=.5, system=.25),
+                              os_pid=42, memory_info=lambda: SimpleNamespace(rss=4096))
+    daemon = SimpleNamespace(is_running=lambda: True, cpu_times=lambda: SimpleNamespace(user=1.0, system=.5),
+                            memory_info=lambda: SimpleNamespace(rss=512), pid=77)
+    monkeypatch.setattr(benchmark.time, 'perf_counter', lambda: 102.5)
+
+    sample = benchmark.collect_sample(ports, process, [daemon], start=100., previous=101.,
+                                      received=26, phase='workload')
+
+    assert reads == [True]
+    assert sample['monotonic_at_s'] == 102.5
+    assert sample['elapsed_s'] == 2.5
+    assert sample['interval_s'] == 1.5
+    assert sample['received'] == 26
+    assert sample['cpu_time_s'] == .75
+    assert sample['cpu_percent'] == 37
+    assert sample['rss_bytes'] == 4096
+    assert sample['queues']['live_forward'] == {'depth': 4, 'oldest_age_ms': 8.5}
+    assert sample['led_frame_submissions'] == 12
+    assert sample['led_transfers_completed'] == 9
+    assert sample['rtpmidid'] == [{'pid': 77, 'cpu_time_s': 1.5, 'rss_bytes': 512}]
+
+    port_diagnostics['queues']['live_forward'] = {'current_depth': 5, 'current_oldest_age_ms': 9}
+    daemon.is_running = lambda: False
+    next_sample = benchmark.collect_sample(ports, process, [daemon], start=100., previous=102.5,
+                                           received=26, phase='end')
+    assert reads == [True, True]
+    assert sample['queues']['live_forward'] == {'depth': 4, 'oldest_age_ms': 8.5}
+    assert next_sample['queues']['live_forward'] == {'depth': 5, 'oldest_age_ms': 9}
+    assert next_sample['rtpmidid'] == [{'pid': 77, 'cpu_time_s': None, 'rss_bytes': None}]

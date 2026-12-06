@@ -79,6 +79,20 @@ def test_older_browsers_and_other_ports_are_caught_by_origin_checks(env, headers
     assert rebooted is False
 
 
+@pytest.mark.parametrize("headers", [
+    {"Origin": "http://["},
+    {"Referer": "http://["},
+    {"Origin": "http://[", "Sec-Fetch-Site": "same-origin"},
+    {"Origin": ""},
+])
+def test_malformed_origin_headers_fail_closed(env, headers):
+    response, rebooted = _reboot_requested(env, headers)
+
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "cross-site request blocked"
+    assert rebooted is False
+
+
 def test_cross_site_post_endpoints_are_guarded_too(env, tmp_path, monkeypatch):
     (tmp_path / "Songs").mkdir()
     monkeypatch.chdir(tmp_path)

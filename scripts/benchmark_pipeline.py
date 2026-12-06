@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import select
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import psutil
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+SAMPLE_INTERVAL_S = 1.0
 SOURCE_CPUS = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
 WEB = os.environ.get('PLV_BENCHMARK_WEB', 'true')
 APPMODE = os.environ.get('PLV_BENCHMARK_APPMODE', 'platform')
@@ -64,7 +66,101 @@ def finish_profile(profile):
     profile.dump_stats(os.environ['PLV_BENCHMARK_PROFILE'])
 
 
+def revision_metadata():
+    def git_output(*args):
+        try:
+            return subprocess.check_output(['git', *args], cwd=ROOT, text=True,
+                                           stderr=subprocess.DEVNULL, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    commit = git_output('rev-parse', 'HEAD')
+    dirty = git_output('status', '--porcelain', '--untracked-files=no') if commit else None
+    return {'revision': commit or os.environ.get('PLV_BENCHMARK_REVISION'),
+            'revision_tracked_changes': bool(dirty) if dirty is not None else None}
+
+
+def read_optional(path):
+    try:
+        return path.read_text().strip().rstrip('\x00')
+    except (OSError, UnicodeError):
+        return None
+
+
+def system_observations():
+    policies = Path('/sys/devices/system/cpu/cpufreq')
+    try:
+        os_release = platform.freedesktop_os_release().get('PRETTY_NAME')
+    except OSError:
+        os_release = None
+    return {
+        'machine': platform.machine(),
+        'kernel': platform.release(),
+        'os_release': os_release,
+        'python': platform.python_version(),
+        'board_model': read_optional(Path('/proc/device-tree/model')),
+        'cpu_governors': {
+            path.parent.name: governor
+            for path in sorted(policies.glob('policy*/scaling_governor'))
+            if (governor := read_optional(path)) is not None
+        },
+        'thermal_zone0_millicelsius': read_optional(Path('/sys/class/thermal/thermal_zone0/temp')),
+    }
+
+
+def process_usage(process):
+    cpu_time_s = rss_bytes = None
+    try:
+        cpu = process.cpu_times()
+        cpu_time_s = cpu.user + cpu.system
+    except psutil.Error:
+        pass
+    try:
+        rss_bytes = process.memory_info().rss
+    except psutil.Error:
+        pass
+    return {'cpu_time_s': cpu_time_s, 'rss_bytes': rss_bytes}
+
+
+def daemon_usage(daemon):
+    # Keep the original PID in every sample and ignore a recycled PID.
+    try:
+        if daemon.is_running():
+            return {'pid': daemon.pid, **process_usage(daemon)}
+    except psutil.Error:
+        pass
+    return {'pid': daemon.pid, 'cpu_time_s': None, 'rss_bytes': None}
+
+
+def collect_sample(ports, process, daemons, *, start, previous, received, phase):
+    observed = time.perf_counter()
+    diagnostics = ports.get_runtime_diagnostics()
+    counters = diagnostics.get('counters', {})
+    count_default = 0 if diagnostics.get('enabled', True) else None
+    # The first reading establishes the baseline for subsequent intervals.
+    system_cpu_percent = psutil.cpu_percent()
+    return {
+        'phase': phase,
+        'monotonic_at_s': observed,
+        'elapsed_s': max(0.0, observed - start),
+        'interval_s': None if previous is None else observed - previous,
+        'received': received,
+        'cpu_percent': process.cpu_percent(),
+        'system_cpu_percent': system_cpu_percent if previous is not None else None,
+        **process_usage(process),
+        'queues': {
+            name: {'depth': queue.get('current_depth'),
+                   'oldest_age_ms': queue.get('current_oldest_age_ms')}
+            for name, queue in diagnostics['queues'].items()
+        },
+        'led_frame_submissions': counters.get('led_frame_submissions', count_default),
+        'led_transfers_completed': counters.get('hardware_frames', count_default),
+        'rtpmidid': [daemon_usage(daemon) for daemon in daemons],
+    }
+
+
 def main():
+    revision = revision_metadata()
     chord_count = int(os.environ.get('PLV_BENCHMARK_CHORDS', '2000'))
     chord_interval = float(os.environ.get('PLV_BENCHMARK_INTERVAL_MS', '20')) / 1000
     if chord_count < 1 or chord_interval <= 0:
@@ -77,6 +173,7 @@ def main():
             app = VisualizerApp()
         cleanup.callback(app.shutdown)
         report = run_benchmark(app, probe, chord_count, chord_interval, cleanup)
+    report.update(revision)
     report['black_buffer_after_shutdown'] = not any(app.ci.ledstrip.strip.getPixels())
     print('BENCHMARK_JSON=' + json.dumps(report), flush=True)
     report_queues = report['diagnostics']['queues']
@@ -100,6 +197,9 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
 
     app.color_mode.MidiEvent = trace_processed
     process = psutil.Process()
+    daemons = [daemon for daemon in psutil.process_iter(attrs=['name'])
+               if daemon.info['name'] == 'rtpmidid']
+    system = system_observations()
     # Stopping the monitor prevents reconnection without persisting changes to
     # the user's configured RTP peer when app.shutdown() saves settings.
     if not app.ci.midiports.stop_midi_monitor():
@@ -122,7 +222,8 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
                            'duration': float(os.environ.get('PLV_BENCHMARK_DURATION', '30')),
                            'seed': int(os.environ.get('PLV_BENCHMARK_SEED', '1'))}
     # Validate before starting any worker.
-    if next(workload(**workload_config), None) is None:
+    first_event = next(workload(**workload_config), None)
+    if first_event is None and profile != 'idle':
         raise ValueError('Benchmark workload contains no events; increase duration')
 
     recv_by_type = {}
@@ -151,12 +252,26 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
     name = next(name for name in mido.get_output_names() if 'PLV-maintenance-benchmark' in name)
     output = mido.open_output(name)
     cleanup.callback(output.close)
-    app.ci.ledstrip.strip.setBrightness(12)
+    strip = app.ci.ledstrip.strip
+    strip.setBrightness(12)
     app.ci.ledsettings.backlight_brightness_percent = 0
     app.ci.menu.led_animation_delay = 0
     app.ci.menu.screensaver_delay = '0'
     app.ci.ledsettings.mode = 'Fading'
     app.ci.ledsettings.fadingspeed = 200
+    settings = {
+        'led_brightness': strip.getBrightness(),
+        'led_backend': type(strip.backend).__name__,
+        'led_dma_wait_enabled': strip._wait_for_dma is not None,
+        'backlight_brightness_percent': app.ci.ledsettings.backlight_brightness_percent,
+        'led_animation_delay': app.ci.menu.led_animation_delay,
+        'screensaver_delay': app.ci.menu.screensaver_delay,
+        'led_mode': app.ci.ledsettings.mode,
+        'fade_speed': app.ci.ledsettings.fadingspeed,
+        'runtime_diagnostics_enabled': os.environ.get('PLV_RUNTIME_DIAGNOSTICS', '1') != '0',
+        'stall_monitor_enabled': os.environ.get('PLV_BENCHMARK_STALLS', '1') != '0',
+        'profiling_enabled': bool(os.environ.get('PLV_BENCHMARK_PROFILE')),
+    }
 
     def send(message):
         if app.stop_event.is_set():
@@ -170,13 +285,17 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
         if app.stop_event.wait(seconds):
             raise BenchmarkStopped
 
+    def sample(start, phase):
+        previous = samples[-1]['monotonic_at_s'] if samples else None
+        samples.append(collect_sample(app.ci.midiports, process, daemons, start=start,
+                                      previous=previous, received=received, phase=phase))
+
     def exercise():
         nonlocal sent, received, scheduled, source_epoch, source_report
         source = None
         try:
             wait(3)  # Startup animation settles before measurement.
             # Single RGB cycles at low brightness.
-            strip = app.ci.ledstrip.strip
             for color in (0x200000, 0x002000, 0x000020, 0):
                 for i in range(strip.numPixels()):
                     strip.setPixelColor(i, color)
@@ -184,7 +303,6 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
                 wait(0.25)
             app.runtime_diagnostics.reset()
             app.ci.midiports.reset_runtime_diagnostics()
-            process.cpu_percent()
             # Verify real sustain state, not just transmission of CC64.
             app.ci.ledsettings.mode = 'Pedal'
             send(mido.Message('control_change', control=64, value=127))
@@ -210,6 +328,19 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
             app.runtime_diagnostics.reset()
             app.ci.midiports.reset_runtime_diagnostics()
             output.close()
+            if profile == 'idle':
+                start = time.perf_counter()
+                deadline = start + workload_config['duration']
+                sample(start, 'start')
+                remaining = deadline - time.perf_counter()
+                while remaining > SAMPLE_INTERVAL_S:
+                    wait(SAMPLE_INTERVAL_S)
+                    sample(start, 'workload')
+                    remaining = deadline - time.perf_counter()
+                wait(max(0.0, remaining))
+                sample(start, 'end')
+                return
+
             runtime_cpus = set(os.sched_getaffinity(0))
             other_cpus = [cpu for cpu in SOURCE_CPUS if cpu not in runtime_cpus]
             if not other_cpus:
@@ -229,26 +360,26 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
             if source.stdout.readline().strip() != 'READY':
                 raise RuntimeError('Independent MIDI source failed to become ready')
             scheduled = iter(workload(**workload_config))
+            start = time.perf_counter()
+            sample(start, 'start')
             source_epoch = time.perf_counter() + .1
-            process.cpu_percent()
             source_deadline = time.monotonic() + max(chord_count * chord_interval,
                                                      workload_config['duration']) + 30
             source_input = str(source_epoch) + '\n'
             while True:
                 try:
-                    stdout, stderr = source.communicate(input=source_input, timeout=1)
+                    stdout, stderr = source.communicate(input=source_input, timeout=SAMPLE_INTERVAL_S)
                     break
                 except subprocess.TimeoutExpired:
                     source_input = None
-                    samples.append({'elapsed_s': time.perf_counter() - source_epoch,
-                                        'received': received, 'rss_bytes': process.memory_info().rss,
-                                        'cpu_percent': process.cpu_percent()})
+                    sample(start, 'workload')
                     if app.stop_event.is_set() or time.monotonic() > source_deadline:
                         raise RuntimeError('Independent source stopped or exceeded its deadline')
             if source.returncode:
                 raise RuntimeError('Independent MIDI source failed: ' + stderr[-2000:])
             source_report = json.loads(stdout)
             sent = source_report['sent']
+            sample(start, 'end')
             wait(2)
             # A fixed sleep alone can hide a stranded final note or miss a
             # forward backlog. Keep rendering until all three stages drain.
@@ -257,6 +388,7 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
                 if probe.drained:
                     break
                 wait(0.01)
+            sample(start, 'drain')
             if source_report['hash'] != received_hash.hexdigest() or sent != received:
                 raise AssertionError('Independent source and reception count/hash differ')
         except BenchmarkStopped:
@@ -289,7 +421,7 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
         cpu_profile = cProfile.Profile()
         cpu_profile.enable()
         cleanup.callback(finish_profile, cpu_profile)
-    stalls = RuntimeStallMonitor().start() if os.environ.get('PLV_BENCHMARK_STALLS', '1') != '0' else None
+    stalls = RuntimeStallMonitor().start() if settings['stall_monitor_enabled'] else None
     if stalls is not None:
         cleanup.callback(stalls.close)
     app.run()
@@ -304,6 +436,7 @@ def run_benchmark(app, probe, chord_count, chord_interval, cleanup):
                                 and pipeline['source_hash_matches'])
     return {'sent': sent, 'received': received, 'recv_by_type': recv_by_type, 'recv_pedals': len(recv_pedal_channels), 'missing_pedals': (chord_count if profile == 'chords' else 0) - len(recv_pedal_channels), 'errors': errors, 'samples': samples,
             'source': source_report, 'workload': workload_config,
+            'sample_interval_s': SAMPLE_INTERVAL_S, 'system': system, 'settings': settings,
             'latency_origin': 'absolute planned emission; includes source scheduling lateness',
             'web_enabled': WEB != 'false', 'appmode': APPMODE,
             'nice': os.getpriority(os.PRIO_PROCESS, 0) if hasattr(os, 'getpriority') else None,

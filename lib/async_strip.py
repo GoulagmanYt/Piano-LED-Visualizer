@@ -194,6 +194,8 @@ class AsyncPixelStrip:
         self._pending_epoch = self._epoch
         self._submitted = time.perf_counter()
         self._dirty = True
+        if self.diagnostics is not None:
+            self.diagnostics.increment_counter("led_frame_submissions")
         self._condition.notify()
 
     def _publish_view(self, view):

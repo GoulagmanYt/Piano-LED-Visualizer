@@ -113,6 +113,35 @@ def test_transmission_does_not_block_producer_and_close_latches_black():
     strip.close()
 
 
+def test_frame_submissions_are_counted_while_a_transfer_is_in_flight():
+    from lib.runtime_diagnostics import RuntimeDiagnostics
+
+    backend = Backend()
+    backend.release.set()
+    dma_entered = threading.Event()
+    dma_release = threading.Event()
+    diagnostics = RuntimeDiagnostics()
+
+    def wait_for_dma():
+        dma_entered.set()
+        assert dma_release.wait(1)
+
+    strip = AsyncPixelStrip(backend, diagnostics=diagnostics, wait_for_dma=wait_for_dma)
+    try:
+        strip.show()
+        assert dma_entered.wait(1)
+        strip.setBrightness(100)
+        strip.show()
+
+        counters = diagnostics.snapshot()['counters']
+        assert counters['led_frame_submissions'] == 3
+        assert counters.get('hardware_frames', 0) == 0
+    finally:
+        dma_release.set()
+        strip.close()
+    assert 1 <= diagnostics.snapshot()['counters']['hardware_frames'] <= 2
+
+
 def test_static_brightness_is_transmitted_once_without_publishing_staged_pixels():
     backend = Backend()
     brightness = []

@@ -151,7 +151,7 @@ WEBSOCKET_PUBLISH_IDLE_TIMEOUT_S = 0.05  # safety net only; producers wake the w
 
 
 class MidiPorts:
-    def __init__(self, usersettings):
+    def __init__(self, usersettings, *, defer_start=False):
         self._closing = False
         self._lifecycle_lock = threading.Lock()
         self._input_lock = threading.RLock()
@@ -230,6 +230,12 @@ class MidiPorts:
         self.forward_condition = threading.Condition()
         self._output_lock = threading.RLock()
 
+        self.portname = "inport"
+        if not defer_start:
+            self.open_ports_and_start()
+
+    def open_ports_and_start(self):
+        """Open native ports and start MIDI I/O after catalog recovery."""
         # Known python-rtmidi first-access quirk on some systems.
         try:
             _get_cached_input_names()
@@ -241,7 +247,6 @@ class MidiPorts:
 
         self.setup_ports()
         self.start_background_workers()
-        self.portname = "inport"
 
     def _ensure_runtime_diagnostics(self):
         if not hasattr(self, "runtime_diagnostics") or self.runtime_diagnostics is None:

@@ -1,5 +1,6 @@
 """Exercise the legacy learning player with a deterministic clock and MIDI output."""
 
+import asyncio
 import json
 import os
 import pickle
@@ -11,6 +12,7 @@ import mido
 import pytest
 
 from lib import learnmidi
+from lib.broadcast_outbox import LearningSummary
 
 
 def play(player, messages):
@@ -46,7 +48,7 @@ def test_section_uses_tempo_and_non_meta_index_from_before_the_start(player):
         mido.Message("note_off", note=62, time=480),
     ])
     assert [due for _, due in player.sent] == pytest.approx([2.0, 3.0, 4.0])
-    timestamps = [item for item in player.socket_send if isinstance(item, (int, float))]
+    timestamps = [item for item in player.socket_send.drain() if isinstance(item, (int, float))]
     assert timestamps == pytest.approx([2.0, 3.0, 4.0])
 
 
@@ -56,6 +58,21 @@ def test_natural_completion_releases_session_and_silences_truncated_notes(player
     assert not player.is_started_midi
     assert player.pending_software_notes == []
     player.midiports.send_all_notes_off.assert_called_once()
+
+
+def test_completed_learning_session_queues_the_full_large_summary(player, monkeypatch):
+    history = [(1.75, -0.02)] * 90_000
+    monkeypatch.setattr(player, "_play_section", lambda: player.right_hand_timing.extend(history))
+    player.learn_midi()
+    summaries = [message for message in player.socket_send.drain() if isinstance(message, LearningSummary)]
+    assert len(summaries) == 1
+
+    async def read_message():
+        return b"".join([part async for part in summaries[0].fragments()])
+
+    summary = json.loads(asyncio.run(read_message()))
+    assert summary["type"] == "session_summary"
+    assert summary["timing_r"] == [[1.75, -0.02]] * len(history)
 
 
 def test_processing_error_also_releases_session_and_silences_output(player, monkeypatch):

@@ -104,7 +104,6 @@ def player(monkeypatch):
     learning.loading = 4
     learning.ticks_per_beat = 480
     learning.sent = sent
-    learning.socket_send = []
     learning.clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(learnmidi.time, "perf_counter", lambda: learning.clock.now)
     monkeypatch.setattr(learnmidi, "fastColorWipe", lambda *args: None)

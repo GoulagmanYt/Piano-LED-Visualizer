@@ -178,9 +178,9 @@ def _read(path):
         raise SequenceFileError("Unable to read sequence file") from error
 
 
-def read():
+def read(path=None):
     with _LOCK:
-        return _read(_PATH)
+        return _read(_PATH if path is None else path)
 
 
 def _replace(path, tree):

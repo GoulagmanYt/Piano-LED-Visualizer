@@ -2,6 +2,8 @@
 
 import sys
 
+import pytest
+
 sys.path.append("./")
 sys.path.append("../")
 
@@ -219,3 +221,159 @@ def test_recording_checks_every_destination_again_after_staging(monkeypatch, tmp
     assert (songs / "Recording_main.mid").read_bytes() == b"existing"
     assert saving.messages_to_save is not None
     saving.menu.render_message.assert_not_called()
+
+
+@pytest.mark.parametrize("during_parse", [False, True])
+def test_stale_reload_leaves_renamed_song_playable(monkeypatch, player, song_path, during_parse):
+    from threading import Event
+
+    from lib import learnmidi
+    from lib.profile_manager import ProfileManager
+
+    songs_dir = song_path.parent
+    profiles = ProfileManager(songs_dir.parent / "profiles.db", songs_dir)
+    profile_id = profiles.create_profile("Player")
+    profiles.update_highscore(profile_id, song_path.name, 1)
+    profiles.update_learning_setting(profile_id, song_path.name, "loop", 0)
+    monkeypatch.setattr(views_api, "SONGS_DIR", songs_dir)
+    monkeypatch.setattr(app_state, "menu", _DummyMenu())
+    monkeypatch.setattr(app_state, "learning", player)
+    monkeypatch.setattr(app_state, "profile_manager", profiles)
+    monkeypatch.setattr(app_state, "current_profile_id", profile_id)
+    player.load_midi(song_path.name)
+    parsed = player.song_tracks
+
+    entered, finish = Event(), Event()
+    if during_parse:
+        parser = learnmidi.merge_learning_tracks
+
+        def slow_parser(midi):
+            entered.set()
+            assert finish.wait(5)
+            return parser(midi)
+
+        monkeypatch.setattr(learnmidi, "load_learning_cache", lambda *_args: None)
+        monkeypatch.setattr(learnmidi, "merge_learning_tracks", slow_parser)
+    else:
+        load_midi = player.load_midi
+
+        def delayed_loader(*args):
+            entered.set()
+            assert finish.wait(5)
+            load_midi(*args)
+
+        monkeypatch.setattr(player, "load_midi", delayed_loader)
+
+    client = webinterface.test_client()
+    assert client.get("/api/change_setting", query_string={
+        "setting_name": "learning_load_song", "value": song_path.name,
+    }).get_json()["success"]
+    worker = player.t
+    try:
+        assert entered.wait(5)
+        assert client.get("/api/change_setting", query_string={
+            "setting_name": "change_song_name", "value": song_path.name, "second_value": "Renamed.mid",
+        }).get_json()["success"]
+    finally:
+        finish.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert player.current_song_name == "Renamed.mid"
+    assert player.song_tracks is parsed
+    assert player.loading == 4
+
+    def play_and_score():
+        player.score_manager.add_score_for_correct_note(0)
+        return False
+
+    monkeypatch.setattr(player, "_play_section", play_and_score)
+    assert client.get("/api/change_setting", query_string={
+        "setting_name": "start_learning_song",
+    }).get_json()["success"]
+    worker = player.t
+    try:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    finally:
+        if worker.is_alive():
+            player.stop_learning()
+            worker.join(timeout=5)
+    assert player.learning_state == "stopped"
+    scores = profiles.get_highscores(profile_id)
+    assert scores["Renamed.mid"] > 1
+    assert song_path.name not in scores
+
+
+def test_bundle_removal_restores_members_when_a_file_operation_fails(monkeypatch, tmp_path):
+    client, songs_dir = _client_with_songs_dir(monkeypatch, tmp_path)
+    files = {"Suite_left.mid": b"left", "Suite_main.mid": b"main", "Suite_main.xml": b"score"}
+    for name, content in files.items():
+        (songs_dir / name).write_bytes(content)
+    blocked = songs_dir / "Suite_main.mid"
+    move = views_api.move_file_noreplace
+
+    def reject_move(source, target):
+        if source == blocked:
+            assert not (songs_dir / "Suite_left.mid").exists()
+            raise PermissionError("could not stage song removal")
+        return move(source, target)
+
+    monkeypatch.setattr(views_api, "move_file_noreplace", reject_move)
+    response = client.get("/api/change_setting", query_string={
+        "setting_name": "remove_song", "value": "Suite_main.mid",
+    })
+
+    assert {path.name: path.read_bytes() for path in songs_dir.iterdir()} == files
+    assert response.status_code == 503
+    assert response.get_json()["success"] is False
+
+
+def test_sheet_music_skips_non_file_and_serves_next_format(monkeypatch, tmp_path):
+    client, songs_dir = _client_with_songs_dir(monkeypatch, tmp_path)
+    (songs_dir / "Study.mid").write_bytes(b"song")
+    (songs_dir / "Study.musicxml").mkdir()
+    (songs_dir / "Study.xml").write_bytes(b"<score/>")
+
+    response = client.get("/api/change_setting", query_string={
+        "setting_name": "download_sheet_music", "value": "Study.mid",
+    })
+
+    assert response.status_code == 200
+    assert response.data == b"<score/>"
+    assert "Study.xml" in response.headers["Content-Disposition"]
+    response.close()
+
+
+def test_sheet_music_uses_resolved_file_and_keeps_download_name(monkeypatch, tmp_path):
+    client, songs_dir = _client_with_songs_dir(monkeypatch, tmp_path)
+    (songs_dir / "Study.mid").write_bytes(b"song")
+    score = songs_dir / "Score.xml"
+    score.write_bytes(b"<score/>")
+    sidecar = songs_dir / "Study.musicxml"
+    try:
+        sidecar.symlink_to(score)
+    except OSError:
+        pytest.skip("File symlinks are unavailable")
+    send_file = views_api.send_file
+
+    def send_resolved(path, **kwargs):
+        assert path == str(score)
+        return send_file(path, **kwargs)
+
+    monkeypatch.setattr(views_api, "send_file", send_resolved)
+    response = client.get("/api/change_setting", query_string={
+        "setting_name": "download_sheet_music", "value": "Study.mid",
+    })
+
+    assert response.status_code == 200
+    assert response.data == b"<score/>"
+    assert "Study.musicxml" in response.headers["Content-Disposition"]
+    response.close()
+
+
+def test_sheet_music_resolver_rejects_a_file_outside_the_catalog(monkeypatch, tmp_path):
+    _client, songs_dir = _client_with_songs_dir(monkeypatch, tmp_path)
+    score = tmp_path / "synthetic-score.xml"
+    score.write_bytes(b"<score/>")
+
+    assert views_api._resolve_sheet_music(score) is None

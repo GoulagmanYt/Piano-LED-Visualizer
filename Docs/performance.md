@@ -163,11 +163,11 @@ A missing final event fails validation even when every received event was handle
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `PLV_BENCHMARK_WORKLOAD` | `chords` | Choose `chords`, `poisson` or `isolated`. |
+| `PLV_BENCHMARK_WORKLOAD` | `chords` | Choose `chords`, `poisson`, `isolated` or `idle`. |
 | `PLV_BENCHMARK_CHORDS` | `2000` | Number of 12-note chords with pedal events; 26 events per chord. |
 | `PLV_BENCHMARK_INTERVAL_MS` | `20` | Absolute target period between chords. |
 | `PLV_BENCHMARK_RATE` | `100` | Individual events/s for the Poisson profile. |
-| `PLV_BENCHMARK_DURATION` | `30` | Duration in seconds for Poisson or isolated notes. |
+| `PLV_BENCHMARK_DURATION` | `30` | Duration in seconds for Poisson, isolated or idle runs. |
 | `PLV_BENCHMARK_SEED` | `1` | Reproducible Poisson schedule, with at most ten simultaneous notes. |
 | `PLV_BENCHMARK_SOURCE_CPU` | spare allowed CPU | Override source affinity; must be outside the runtime's affinity. |
 | `PLV_BENCHMARK_WEB` | `true` | Set `false` for a controlled comparison without the web interface. |
@@ -194,6 +194,36 @@ cadence. Keep `PLV_BENCHMARK_STALLS` fixed within each comparison;
 repeat the comparison with `0` separately. For `isolated`, use
 `PLV_BENCHMARK_DURATION=300` for roughly 200 cold `note_on` samples; the default
 30 seconds supplies only about twenty.
+
+### Matched runs on Zero 2 W
+
+Record the baseline and candidate revisions, board and firmware, client and
+daemon versions, LED brightness and count, LCD state, CPU and network policy,
+topology, and power supply. Keep these conditions fixed for each workload.
+Interleave five baseline/candidate pairs for idle, normal playing, dense chords
+and mixed web/LCD load. Use `idle` for silence, a fixed `poisson` rate and seed
+for normal playing, and `chords` with a fixed interval for dense input. For the
+mixed condition, repeat the same browser actions and LCD transitions during a
+fixed input workload. For extended learning, run a 30-minute session per
+revision using the same song, mode, tempo and input. Record the procedure and
+start/end times for the externally driven workloads.
+
+Use the benchmark start and terminal samples to calculate application and
+daemon CPU seconds over the same elapsed window. Compare steady and peak
+sampled RSS, system CPU, queue depth and oldest event age. The submissions
+counter measures frames accepted by the LED worker. The completed transfers
+counter measures hardware completions. A frame may be coalesced before
+transmission. Keep MIDI stage latency and LED/LCD measurements separate.
+Record baseline variance before freezing improvement thresholds and document
+any extra repeats and their reason.
+
+The local benchmark log includes the ALSA client listing for diagnosis.
+Remove that field from any benchmark report you share.
+
+Measure energy at the same stated supply boundary, such as a USB power meter
+between the supply and the Pi, with the same devices, brightness, and workload
+duration. Report mean watts and watt-hours over the recorded interval. Keep
+energy acceptance pending if no suitable meter is available.
 
 ### Comparing bulk upload and fade cadence
 
@@ -279,6 +309,85 @@ Analyzing a network capture with `scripts/analyze_midi_latency.py` requires
 source and receiver timestamps and validation of message identity and order.
 Published JSON files are summaries; they do not replace these raw captures.
 See the [network protocol](measurements/rtp_latency_9aa05ea.md#measurement).
+
+## RTP delivery verification
+
+Use a separate capture directory for each tested revision. Register every
+scheduled attempt before starting either host. Routes `osc` and `midi` use the
+existing production RTP path. Route `udp` is the matched direct control.
+Reuse the same attempt number for an OSC trial and its control. Keep the
+ledger and attempt markers even if a recorder fails to start.
+
+```bash
+python scripts/capture_rtp_measurements.py register --directory captures \
+  --revision FULL_GIT_SHA --route osc --attempt 1
+python scripts/capture_rtp_measurements.py register --directory captures \
+  --revision FULL_GIT_SHA --route udp --attempt 1
+python scripts/capture_rtp_measurements.py register --directory captures \
+  --revision FULL_GIT_SHA --route midi --attempt 1
+```
+
+Copy the ledger and registration markers to the Pi and PC. On the PC, point
+the OSC receiver at the loopback output port of OSCMidi and the MIDI receiver
+at a decoded input on the receiving path before OSC conversion. Use a
+different UDP port for the direct control. Start the selected receiver and
+wait for `READY` before sending. The default receive windows are 70 seconds
+for OSC and UDP and 15 seconds for MIDI. If needed, set `--seconds` to cover
+the fixture and the delay between receiver readiness and source start.
+
+```bash
+python scripts/capture_rtp_measurements.py receive --directory captures \
+  --route osc --attempt 1 --bind 127.0.0.1:OSC_PORT
+python scripts/capture_rtp_measurements.py receive --directory captures \
+  --route midi --attempt 1 --midi-port "DECODED_MIDI_INPUT"
+python scripts/capture_rtp_measurements.py receive --directory captures \
+  --route udp --attempt 1 --bind PC_IP:UDP_PORT
+```
+
+On the Pi, select the local ALSA output connected to the virtual input used
+by the production visualizer. Verify the selected ports on each host and keep
+the production MIDI configuration fixed throughout the paired trials.
+
+```bash
+python scripts/capture_rtp_measurements.py send --directory captures \
+  --route osc --attempt 1 --midi-port "ALSA_OUTPUT"
+python scripts/capture_rtp_measurements.py send --directory captures \
+  --route midi --attempt 1 --midi-port "ALSA_OUTPUT"
+python scripts/capture_rtp_measurements.py send --directory captures \
+  --route udp --attempt 1 --target PC_IP:UDP_PORT
+```
+
+For cross-host timing, start the clock responder on the Pi with
+`python scripts/capture_rtp_measurements.py clock --bind PI_IP:CLOCK_PORT` and pass
+`--clock PI_IP:CLOCK_PORT` to the PC receiver. Keep the responder available
+through the capture so that the receiver can bound clock offset before and
+after the workload. The two recorders write independent monotonic event
+times. Combine their stream files with the ledger in one directory and run
+the validator.
+
+```bash
+python tools/plot_rtp_measurements.py captures/ledger.json --report delivery.json
+```
+
+Optional `ROUTE-N-observations.json` files can record taps named
+`local_handoff`, `pi_egress`, `pc_ingress` and `receiving_client`. Each tap
+can provide `packet_sequences`, `midi_events_hex` or `event_count`. Preserve
+packet and decoded event counts independently. Use isolated synthetic traffic
+for these captures so the output contains only the fixture.
+
+Keep all instrumentally valid attempts, including deliveries with missing,
+duplicate, reordered or extra events. The OSC gate compares the observable
+pitch and press/release sequence from the published seed-1947 workload. The
+decoded MIDI gate covers channels, velocities, controllers and both
+release encodings. Each production route needs at least three valid
+attempts per revision and permits at most two replacements for documented
+instrument failures. Record the UDP control independently. Include only exact
+deliveries with clock evidence in latency statistics, with p50, p95, p99 and
+maximum tied to the named capture boundaries. Keep stages without a tap
+marked unknown. Before sharing records, verify that the files contain only
+the synthetic events, revision, timing, instrument state and non-identifying
+metadata needed for verification. Keep endpoint addresses, port names and
+credentials out of shared captures.
 
 ## Preparing a physical measurement
 

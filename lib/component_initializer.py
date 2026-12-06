@@ -38,7 +38,7 @@ class ComponentInitializer:
         
         # Phase 2: Initialize components that depend on UserSettings in parallel
         with ThreadPoolExecutor(max_workers=2) as executor:
-            midiports_future = executor.submit(MidiPorts, self.usersettings)
+            midiports_future = executor.submit(MidiPorts, self.usersettings, defer_start=True)
             ledsettings_future = executor.submit(LedSettings, self.usersettings)
             
             # Wait for phase 2 components
@@ -128,6 +128,7 @@ class ComponentInitializer:
         if not self.args.skipupdate:
             threading.Thread(target=disable_midi_scripts, daemon=True).start()
         threading.Thread(target=install_midi2abc, daemon=True).start()
+        self.midiports.open_ports_and_start()
         self.midiports.start_midi_monitor()
         threading.Thread(target=startup_animation,
                          args=(self.ledstrip, self.ledsettings, 3800, self.midiports),

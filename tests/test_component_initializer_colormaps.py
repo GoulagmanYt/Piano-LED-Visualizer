@@ -40,6 +40,10 @@ class FakeMidiPorts:
     def add_instance(self, instance):
         self.instances.append(instance)
 
+
+    def open_ports_and_start(self):
+        self.ports_started = True
+
     def start_midi_monitor(self):
         self.monitor_started = True
 

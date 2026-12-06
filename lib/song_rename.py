@@ -92,10 +92,12 @@ def validate_song_binding(path, token):
         raise SongFileError(f"The binding for {path.name} has changed", 409)
 
 
-def _file_identity(path):
+def _file_identity(path, expected_metadata):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise SongFileError(f"{path.name} is not a regular file", 409)
+    if _metadata(info) != expected_metadata:
+        raise SongFileError(f"{path.name} changed while preparing the rename", 409)
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
              | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(os.open(path, flags), "rb") as handle:
@@ -164,7 +166,7 @@ def _plan_moves(songs_dir, old_name, new_name, grouped, legacy):
         if _stat_if_present(songs_dir / destination_name) is not None:
             raise SongFileError(f"{destination_name} already exists", 409)
         moves.append({"source": source.name, "destination": destination_name,
-                      "identity": _file_identity(source), "destination_absent": True})
+                      "destination_absent": True})
     return moves
 
 
@@ -183,7 +185,7 @@ def _sync_directory(path):
         os.close(descriptor)
 
 
-def _atomic_rename_noreplace(source, destination):
+def move_file_noreplace(source, destination):
     if os.name == "nt":
         os.rename(source, destination)
         return
@@ -205,7 +207,7 @@ def _atomic_rename_noreplace(source, destination):
 
 
 def _move_noreplace(source, destination):
-    _atomic_rename_noreplace(source, destination)
+    move_file_noreplace(source, destination)
 
 
 def _publish_intent(path, document):
@@ -219,7 +221,7 @@ def _publish_intent(path, document):
             handle.write(_encode_record(document))
             handle.flush()
             os.fsync(handle.fileno())
-        _atomic_rename_noreplace(temporary, path)
+        move_file_noreplace(temporary, path)
         _sync_directory(path.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -312,28 +314,27 @@ def _validate_intent(document):
         raise ValueError("Invalid song rename profile snapshots")
 
 
-def _remaining_moves(songs_dir, document):
-    remaining = []
+def _inspect_moves(songs_dir, document):
+    files = {}
     candidates = set()
     for move in document["moves"]:
         source, target = songs_dir / move["source"], songs_dir / move["destination"]
         candidates.update((source.name, target.name))
-        source_exists = _stat_if_present(source) is not None
-        target_exists = _stat_if_present(target) is not None
-        if source_exists == target_exists:
+        source_info = _stat_if_present(source)
+        target_info = _stat_if_present(target)
+        if (source_info is None) == (target_info is None):
             raise ValueError(f"Cannot identify one location for {source.name}")
-        identity_path = source if source_exists else target
-        if _file_identity(identity_path) != move["identity"]:
-            raise ValueError(f"File identity differs for {identity_path.name}")
-        if source_exists:
-            remaining.append((source, target))
+        path, info = (source, source_info) if source_info is not None else (target, target_info)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path.name} is not a regular file")
+        files[path] = _metadata(info)
 
     for path in songs_dir.iterdir():
         if (path.name not in candidates and (path.is_symlink() or path.is_file())
                 and _member_destination(path.name, document["old_name"], document["new_name"],
                                         document["grouped"], document["legacy"]) is not None):
             raise ValueError(f"Unrecorded song member {path.name}")
-    return remaining
+    return files
 
 
 def _maintain_caches(songs_dir, mapping):
@@ -364,25 +365,39 @@ def _maintain_caches(songs_dir, mapping):
                 pass
 
 
-def _complete_rename(songs_dir, profiles, document):
+def _complete_rename(songs_dir, profiles, document, verified_files):
     from lib.profile_manager import empty_song_rename_rows
 
     mapping = _move_mapping(document["moves"])
     before = document["profile_rows"]["before"]
     after = document["profile_rows"]["after"]
-    remaining = _remaining_moves(songs_dir, document)
+    remaining = [(songs_dir / source, songs_dir / target) for source, target in mapping.items()
+                 if songs_dir / source in verified_files]
     current = profiles.read_song_rename_rows(mapping) if profiles is not None else empty_song_rename_rows()
     if current != before and (current != after or remaining):
         raise ValueError("The affected profile rows do not match the recorded rename state")
 
+    completed_files = verified_files.copy()
+    renamed_ctimes = {}
     for source, target in remaining:
         _move_noreplace(source, target)
+        info = target.lstat()
+        metadata = _metadata(info)
+        if not stat.S_ISREG(info.st_mode) or metadata[:4] != completed_files.pop(source)[:4]:
+            raise ValueError(f"File changed while moving {source.name}")
+        completed_files[target] = metadata
+        renamed_ctimes[metadata[:2]] = metadata[4]
+    # The last rename of an inode can update the ctime of its other hard links.
+    completed_files = {
+        path: (*metadata[:4], renamed_ctimes.get(metadata[:2], metadata[4]))
+        for path, metadata in completed_files.items()
+    }
     _sync_directory(songs_dir)
 
     if current != after:
         profiles.apply_song_rename(mapping, before, after)
-    if _remaining_moves(songs_dir, document):
-        raise ValueError("The song rename still has incomplete file moves")
+    if _inspect_moves(songs_dir, document) != completed_files:
+        raise ValueError("The files do not match the completed rename state")
     if profiles is not None and profiles.read_song_rename_rows(mapping) != after:
         raise ValueError("The affected profile rows do not match the completed rename state")
 
@@ -398,18 +413,18 @@ def rename_song(old_name, new_name, songs_dir, profiles, *, grouped=False, legac
     from lib.profile_manager import empty_song_rename_rows
 
     songs_dir = Path(songs_dir).absolute()
-    with catalog_lock:
-        require_catalog_writable(songs_dir)
-        extensions = ALLOWED_SONG_EXTENSIONS if legacy else {"mid"}
-        if not legacy:
-            old_name = validate_song_filename(old_name, allowed_extensions=extensions)
-            new_name = validate_song_filename(new_name, allowed_extensions=extensions)
-        old_name = _validated_name(old_name, legacy=legacy, extensions=extensions)
-        new_name = _validated_name(new_name, extensions=extensions)
-        grouped = grouped or (not legacy and Path(old_name).stem.endswith("_main"))
-        if grouped and not Path(old_name).stem.endswith("_main"):
-            raise SongFileError("grouped rename requires a bundle main song")
-        try:
+    extensions = ALLOWED_SONG_EXTENSIONS if legacy else {"mid"}
+    if not legacy:
+        old_name = validate_song_filename(old_name, allowed_extensions=extensions)
+        new_name = validate_song_filename(new_name, allowed_extensions=extensions)
+    old_name = _validated_name(old_name, legacy=legacy, extensions=extensions)
+    new_name = _validated_name(new_name, extensions=extensions)
+    grouped = grouped or (not legacy and Path(old_name).stem.endswith("_main"))
+    if grouped and not Path(old_name).stem.endswith("_main"):
+        raise SongFileError("grouped rename requires a bundle main song")
+    try:
+        with catalog_lock:
+            require_catalog_writable(songs_dir)
             ensure_mutations_allowed(songs_dir.parent)
             directory = _stat_if_present(songs_dir)
             if directory is None:
@@ -420,40 +435,93 @@ def rename_song(old_name, new_name, songs_dir, profiles, *, grouped=False, legac
             mapping = _move_mapping(moves)
             if check_active is not None:
                 check_active(mapping)
+            files = {}
+            bindings = []
+            for name in mapping:
+                source = songs_dir / name
+                if not stat.S_ISREG(source.lstat().st_mode):
+                    raise SongFileError(f"{name} is not a regular file", 409)
+                binding = capture_song_binding(source)
+                bindings.append(binding)
+                files[source] = binding.identity
+            directory_identity = _metadata(directory)[:2]
+
+        document = {"version": _INTENT_VERSION, "operation_id": uuid4().hex,
+                    "old_name": old_name, "new_name": new_name, "grouped": grouped, "legacy": legacy,
+                    "moves": moves}
+        for move in moves:
+            try:
+                source = songs_dir / move["source"]
+                move["identity"] = _file_identity(source, files[source])
+            except FileNotFoundError as exc:
+                raise SongFileError("The song files changed while preparing the rename", 409) from exc
+
+        with catalog_lock:
+            require_catalog_writable(songs_dir)
+            ensure_mutations_allowed(songs_dir.parent)
+            for binding in bindings:
+                validate_song_binding(binding.path, binding)
+            try:
+                if (_metadata(songs_dir.lstat())[:2] != directory_identity
+                        or _inspect_moves(songs_dir, document) != files):
+                    raise ValueError("The planned song files are no longer in place")
+            except (OSError, ValueError) as exc:
+                raise SongFileError("The song files changed while preparing the rename", 409) from exc
+            if check_active is not None:
+                check_active(mapping)
             if profiles is None:
                 rows = {"before": empty_song_rename_rows(), "after": empty_song_rename_rows()}
             else:
                 rows = profiles.prepare_song_rename(mapping)
-            document = {"version": _INTENT_VERSION, "operation_id": uuid4().hex,
-                        "old_name": old_name, "new_name": new_name, "grouped": grouped, "legacy": legacy,
-                        "moves": moves, "profile_rows": rows}
+            document["profile_rows"] = rows
             _validate_intent(document)
             envelope = {"checksum": _record_digest(document), "record": document}
             _publish_intent(intent_path(songs_dir), envelope)
-            mapping = _complete_rename(songs_dir, profiles, document)
-        except MutationBlockedError as exc:
-            raise SongFileError(str(exc), 503) from exc
-        except SongFileError:
-            raise
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            raise SongFileError(f"Unable to complete song rename: {exc}", 503) from exc
-        if rebind is not None:
-            rebind(mapping)
-        return mapping
+            mapping = _complete_rename(songs_dir, profiles, document, files)
+            if rebind is not None:
+                rebind(mapping)
+            return mapping
+    except MutationBlockedError as exc:
+        raise SongFileError(str(exc), 503) from exc
+    except SongFileError:
+        raise
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise SongFileError(f"Unable to complete song rename: {exc}", 503) from exc
 
 
 def recover_song_rename(songs_dir, profiles):
     songs_dir = Path(songs_dir).absolute()
-    with catalog_lock:
-        path = intent_path(songs_dir)
-        try:
-            if _stat_if_present(path) is None:
+    path = intent_path(songs_dir)
+    try:
+        with catalog_lock:
+            intent = _stat_if_present(path)
+            if intent is None:
                 return
             ensure_mutations_allowed(songs_dir.parent)
-            if not stat.S_ISDIR(songs_dir.lstat().st_mode):
+            directory = songs_dir.lstat()
+            if not stat.S_ISDIR(directory.st_mode):
                 raise ValueError("Invalid Songs directory")
-            document = _read_intent(path)
-            _validate_intent(document)
-            _complete_rename(songs_dir, profiles, document)
-        except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError, MutationBlockedError) as exc:
-            raise SongFileError(f"Pending song rename requires recovery: {exc}", 503) from exc
+
+        document = _read_intent(path)
+        _validate_intent(document)
+        with catalog_lock:
+            if _metadata(path.lstat()) != _metadata(intent):
+                raise ValueError("The pending song rename record changed")
+            files = _inspect_moves(songs_dir, document)
+
+        for move in document["moves"]:
+            source = songs_dir / move["source"]
+            identity_path = source if source in files else songs_dir / move["destination"]
+            if _file_identity(identity_path, files[identity_path]) != move["identity"]:
+                raise ValueError(f"File identity differs for {identity_path.name}")
+
+        with catalog_lock:
+            ensure_mutations_allowed(songs_dir.parent)
+            if _metadata(path.lstat()) != _metadata(intent):
+                raise ValueError("The pending song rename record changed")
+            if (_metadata(songs_dir.lstat())[:2] != _metadata(directory)[:2]
+                    or _inspect_moves(songs_dir, document) != files):
+                raise ValueError("The pending song rename files changed")
+            _complete_rename(songs_dir, profiles, document, files)
+    except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError, MutationBlockedError) as exc:
+        raise SongFileError(f"Pending song rename requires recovery: {exc}", 503) from exc

@@ -223,6 +223,33 @@ def test_websocket_connection_and_message_limits(running_server, monkeypatch):
 
 
 @pytest.mark.parametrize("running_server", [True], indirect=True)
+def test_learning_delivers_a_large_summary_as_one_text_message(running_server, monkeypatch):
+    outbox = BroadcastOutbox()
+    summary = {"type": "session_summary", "score": 900, "timing_r": [[1.75, -0.02]] * 90_000}
+    assert len(json.dumps(summary).encode()) > 1024 * 1024
+    connected = threading.Event()
+    monkeypatch.setattr(web_mod.app_state, "learning", SimpleNamespace(socket_send=outbox))
+    monkeypatch.setattr(web_mod.app_state, "midiports", SimpleNamespace(
+        add_websocket_midi_message=lambda _: connected.set(),
+    ))
+    url = f"ws://127.0.0.1:{running_server.address.port}/learning"
+
+    async def receive_summary():
+        async with web_mod.websockets.connect(url, max_size=4 * 1024 * 1024) as client:
+            await client.send("midi_event note_on")
+            assert await asyncio.to_thread(connected.wait, 2)
+            assert outbox.append_learning_summary(summary)
+            outbox.append("after summary")
+            message = await asyncio.wait_for(client.recv(), 3)
+            assert isinstance(message, str)
+            assert json.loads(message) == summary
+            assert await asyncio.wait_for(client.recv(), 2) == "after summary"
+
+    asyncio.run(receive_summary())
+    assert running_server.errors == []
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
 def test_opening_handshakes_count_toward_the_transport_limit(running_server, monkeypatch):
     monkeypatch.setattr(web_mod, "MAX_WEBSOCKET_TRANSPORTS", 2)
     address = running_server.address

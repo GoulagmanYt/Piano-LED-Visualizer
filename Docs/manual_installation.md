@@ -111,6 +111,33 @@ sudo /home/Piano-LED-Visualizer/.venv/bin/python -I \
 Use `sudo python3 -I` in place of the venv interpreter for a system Python
 installation.
 
+### Verification on installation copies
+
+Use separate copies of a legacy system-Python installation and a virtual
+environment installation, with existing songs, sequences and SQLite profiles.
+Record the initial revision, owned files and mode bits. Run the updater with
+the service's interpreter. During candidate validation, check health and
+attempt a persistent change through HTTP and LCD. On a copied deployment,
+cause the candidate's health check to fail and compare the managed files and
+SQLite rows after recovery. Confirm the previous service starts and the usual
+MIDI and browser clients reconnect. Check the same song, score, sequence and
+practice settings on a fresh supported installation.
+
+The opt-in Practice test opens the served Flask page and the configured
+Practice tool in Chromium. It relays a held note, closes the real local
+WebSocket, checks that the iframe gets its release, and waits for reconnect.
+Run it with Playwright and its Chromium browser installed in the test
+environment.
+
+```bash
+PLV_E2E_PRACTICE=1 python -m pytest -q tests/test_practice_browser.py
+```
+
+Set `PLV_E2E_PRACTICE_URL` to test another configured Practice tool.
+Set `PLV_E2E_BROWSER_CHANNEL=chrome` to use installed Google Chrome.
+
+### Planned downgrade
+
 For a planned downgrade after a successful update, run the updater as an
 administrator with the service's interpreter and add `--downgrade REVISION`.
 Choose a locally available earlier revision with the activation compatibility

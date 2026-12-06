@@ -64,6 +64,14 @@ once per chord and assigns results to the song's roles. A wrong note is matched
 to the nearest expected note; the software does not detect which physical hand
 the player used.
 
+Local practice owns a separate copy of the input notes. The queue lock
+establishes a new generation and clears that copy on start, restart, stop
+and mode changes. Melody and Rhythm admit notes into the copy. Listen leaves
+it disabled. The MIDI adapter retains unconsumed events in order across
+chord and timing boundaries. An overrun drops the partial learning history
+and resets held keys on the next generation. Rendering, guide notes and
+forwarding retain their own queues.
+
 The LED driver composes atomically published frames: notes, sustain and active
 effects take priority over learning and preview views, which take priority over
 animations. Each view owns its pixels and releases its layer when it exits.
@@ -76,13 +84,16 @@ For `/learning`, ordered delivery starts when the dispatcher admits a batch
 to the clients present at the drain. The practice producer wakes the
 dispatcher and retains up to 100 pending notes, subject to practice being
 active for delivery. The learning outbox is polled and retains the newest
-4,096 messages up to 2 MiB of UTF-8 payload. Within a drain, practice
+4,096 messages with a 2 MiB queue budget. Within a drain, practice
 messages precede learning messages. Dispatch interleaves each enqueue with
 writer progress, even when both producers are full.
 
 Each connection has one writer, a FIFO of 100 pending messages and a 1 MiB
-payload budget that includes the send in flight. Payload strings are shared
-across clients. If either limit is reached, or a send takes more than two
+queue budget that includes the send in flight. Payloads are shared across
+clients. Learning summaries up to 16 MiB remain a single JSON text message.
+Summaries larger than 64 KiB use a shared temporary file and stream in
+64 KiB fragments. Each disk-backed summary reserves 512 KiB of queue budget.
+If either queue limit is reached, or a send takes more than two
 seconds, the server drops that client's backlog and closes the connection.
 Disconnect and shutdown cancel pending writes. A new connection starts with
 live delivery. When the last client has left, the next subscription clears
@@ -99,6 +110,31 @@ messages in either the render or live-forward lane and reserves the final
 existing lossless queue policy. These limits describe retained payload and
 queue capacity. Process memory also includes interpreter and network
 transport overhead.
+
+## Song catalog and activation
+
+The application takes the process lock before opening the catalog. The catalog
+lock coordinates persistent song publication, deletion, rename and the
+reservation of loaded or playing songs. Profile operations acquire their lock
+after the catalog lock. Asynchronous parsing prepares the loaded song outside
+the catalog lock and checks its binding again before publishing the result.
+Bindings expire when a song is renamed, removed or replaced at the same path.
+
+The rename coordinator records the expected files and profile rows in a
+private journal before moving songs and sidecars. It checks the complete
+record before resuming after restart and removes the journal after the file
+moves and profile transaction are verified. A corrupt or ambiguous journal
+blocks catalog writes and song operations that require a verified binding.
+Health and standalone MIDI/LED operation remain available. During update
+validation the candidate serves health checks. Once the mutation gate lifts,
+it recovers the catalog before opening MIDI ports and starting the MIDI
+workers and WebSocket listener.
+
+An application send confirms a local handoff. Packet ingress confirms
+arrival at the instrumented network boundary. A receiving-client capture
+checks the events the client actually emits or exposes. See the [RTP delivery
+verification procedure](performance.md#rtp-delivery-verification) for the
+separate capture routes and timing requirements.
 
 ## Resources and shutdown
 

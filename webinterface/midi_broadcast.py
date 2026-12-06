@@ -1,6 +1,6 @@
 import asyncio
 
-from lib.broadcast_outbox import MAX_MIDI_BROADCAST_PAYLOAD_BYTES
+from lib.broadcast_outbox import LearningSummary, MAX_MIDI_BROADCAST_PAYLOAD_BYTES
 from lib.log_setup import logger
 
 
@@ -45,8 +45,12 @@ class MidiBroadcaster:
 
     async def publish(self, messages, peers):
         for message in messages:
-            payload = str(message)
-            size = len(payload.encode("utf-8"))
+            if isinstance(message, LearningSummary):
+                payload = message
+                size = payload.retained_bytes
+            else:
+                payload = str(message)
+                size = len(payload.encode("utf-8"))
             if size > MAX_MIDI_BROADCAST_PAYLOAD_BYTES:
                 # The producer enforces this too, before adding to its outbox.
                 continue
@@ -73,10 +77,14 @@ class MidiBroadcaster:
                 payload, size = await writer.pending.get()
                 try:
                     async with asyncio.timeout(self.send_timeout):
-                        await websocket.send(payload)
+                        if isinstance(payload, LearningSummary):
+                            await websocket.send(payload.fragments(), text=True)
+                        else:
+                            await websocket.send(payload)
                 finally:
                     writer.retained_bytes -= size
                     writer.pending.task_done()
+                    del payload
         except TimeoutError:
             self._drop(websocket, "send timed out")
         except Exception:
