@@ -9,6 +9,7 @@ from lib.functions import (
     stop_midi_playback,
 )
 from lib.led_animations import get_registry
+from lib import sequence_store
 from lib.midiport_resolver import (
     filter_valid_input_ports,
     filter_valid_output_ports,
@@ -27,7 +28,6 @@ import psutil
 import threading
 import webcolors as wc
 import mido
-from xml.dom import minidom
 import xml.etree.ElementTree as ET
 import glob
 import shutil
@@ -46,13 +46,15 @@ from lib.rpi_drivers import GPIO
 from lib.log_setup import logger
 from lib.led_power import POWER_DEFAULTS, estimate_led_power, parse_power_setting
 from lib.song_listing import list_songs_page
+from lib.activation_guard import MutationBlockedError
+from lib.song_rename import (
+    capture_song_binding, catalog_lock, rename_song, require_catalog_writable, validate_song_binding,
+)
 from flask import abort
 from lib.song_file_security import (
     SongFileError,
     bundle_member_paths,
-    bundle_prefix,
     is_bundle_main,
-    resolve_song_cache_path,
     resolve_song_path,
     validate_song_filename,
 )
@@ -62,7 +64,7 @@ GPIO.setmode(GPIO.BCM)
 GPIO.setup(SENSECOVER, GPIO.IN, GPIO.PUD_UP)
 
 pid = psutil.Process(os.getpid())
-SONGS_DIR = Path("Songs").resolve()
+SONGS_DIR = Path("Songs")
 SHEET_MUSIC_EXTENSIONS = (".musicxml", ".xml", ".mxl", ".abc")
 
 
@@ -103,17 +105,11 @@ def _song_error(error, status_code=None, **extra):
     return jsonify(payload), status
 
 
-def _rename_song_cache_if_exists(old_name, new_name):
-    old_cache = resolve_song_cache_path(old_name, base_dir=SONGS_DIR)
-    new_cache = resolve_song_cache_path(new_name, base_dir=SONGS_DIR)
-    if old_cache.exists():
-        old_cache.rename(new_cache)
-
-
 def _delete_song_cache_if_exists(song_name):
-    cache_path = resolve_song_cache_path(song_name, base_dir=SONGS_DIR)
-    if cache_path.exists():
-        cache_path.unlink()
+    name = validate_song_filename(song_name, allowed_extensions={"mid"})
+    cache_dir = Path(SONGS_DIR) / "cache"
+    if not cache_dir.is_symlink():
+        (cache_dir / f"{name}.p").unlink(missing_ok=True)
 
 
 def _sidecar_paths(song_name):
@@ -122,34 +118,231 @@ def _sidecar_paths(song_name):
         yield song_path.with_suffix(extension)
 
 
-def _migrate_legacy_colon_song_files(base_dir=SONGS_DIR):
+def _migrate_legacy_colon_song_files(base_dir=SONGS_DIR, profiles=None):
+    """Normalize legacy names under the same journal used by explicit renames."""
     base_path = Path(base_dir)
-    if not base_path.is_dir():
-        return
-    try:
-        for entry in base_path.iterdir():
-            if ":" in entry.name:
-                clean_name = entry.name.replace(":", "-")
-                target = base_path / clean_name
-                if not target.exists():
-                    entry.rename(target)
-                    logger.info("Migrated legacy song filename: %s -> %s", entry.name, clean_name)
-    except Exception as exc:
-        logger.warning("Error migrating legacy song filenames: %s", exc)
+    with catalog_lock:
+        require_catalog_writable(base_path)
+        if not base_path.is_dir():
+            return
+        entries = sorted(base_path.iterdir(), key=lambda entry: entry.name)
+        mains = [entry for entry in entries
+                 if entry.suffix.lower() == ".mid" and ":" in entry.name and entry.stem.endswith("_main")]
+        prefixes = tuple(main.stem.removesuffix("_main") + "_" for main in mains)
+        candidates = [
+            *((main, True) for main in mains),
+            *((entry, False) for entry in entries if not entry.name.startswith(prefixes)),
+        ]
+        for entry, grouped in candidates:
+            if (":" not in entry.name or entry.suffix.lower() not in (".mid", *SHEET_MUSIC_EXTENSIONS)
+                    or not entry.is_file()):
+                continue
+            clean_name = entry.name.replace(":", "-")
+            try:
+                rename_song(entry.name, clean_name, base_path, profiles, grouped=grouped, legacy=True)
+            except SongFileError as error:
+                if error.status_code != 409:
+                    raise
+                logger.warning("Legacy song name retained: %s", error)
 
 
-_migrate_legacy_colon_song_files()
+def _assert_catalog_idle(renames):
+    learning = app_state.learning
+    scheduler = app_state.playback_scheduler or getattr(app_state.saving, "playback_scheduler", None)
+    for owner in (learning, scheduler):
+        active_song = getattr(owner, "catalog_song", None)
+        if callable(active_song) and active_song() in renames:
+            raise SongFileError("Stop playback or learning before changing this song", status_code=409)
 
 
-def _bundle_renames(current_name, new_name):
-    old_prefix = bundle_prefix(current_name)
-    new_prefix = Path(new_name).stem
-    renames = []
-    for member in bundle_member_paths(current_name, base_dir=SONGS_DIR):
-        suffix = member.name[len(old_prefix):]
-        member_new_name = validate_song_filename(f"{new_prefix}{suffix}")
-        renames.append((member, resolve_song_path(member_new_name, base_dir=SONGS_DIR, must_exist=False)))
-    return renames
+def _rebind_catalog_song(renames):
+    rebind = getattr(app_state.learning, "rebind_catalog_song", None)
+    if callable(rebind):
+        rebind(renames, SONGS_DIR)
+
+
+LEARNING_SETTING_ACTIONS = {
+    "change_practice",
+    "change_tempo",
+    "change_hands",
+    "change_mute_hand",
+    "learning_start_point",
+    "learning_end_point",
+    "set_current_time_as_start_point",
+    "set_current_time_as_end_point",
+    "change_handL_color",
+    "change_handR_color",
+    "change_wrong_notes",
+    "change_future_notes",
+    "change_learning_loop",
+    "number_of_mistakes",
+    "change_left_led_active",
+    "change_right_led_active",
+}
+
+
+def _change_loaded_learning_setting(setting_name, value, restart_requests):
+    learning = app_state.learning
+    learning_song = getattr(learning, "current_song_name", None)
+    learning_binding = getattr(learning, "song_binding", None)
+    learning_profile = app_state.current_profile_id
+    profiles = app_state.profile_manager
+    if learning_binding is not None:
+        validate_song_binding(learning_binding.path, learning_binding)
+    elif learning_song:
+        require_catalog_writable(SONGS_DIR)
+
+    def save_profile_settings(**settings):
+        if learning_profile and learning_song and profiles is not None:
+            for key, value in settings.items():
+                profiles.update_learning_setting(int(learning_profile), learning_song, key, value,
+                                                 song_binding=learning_binding)
+
+    if setting_name == "change_practice":
+        learning.practice = clamp(int(value), 0, len(learning.practiceList) - 1)
+        save_profile_settings(practice=learning.practice)
+        return jsonify(success=True)
+
+    if setting_name == "change_tempo":
+        value = int(value)
+        learning.set_tempo = value
+        learning.set_tempo = clamp(learning.set_tempo, 10, 200)
+        save_profile_settings(tempo=learning.set_tempo)
+
+        return jsonify(success=True)
+
+    if setting_name == "change_hands":
+        value = int(value)
+        learning.hands = value
+        learning.hands = clamp(learning.hands, 0, len(learning.handsList) - 1)
+        save_profile_settings(hands=learning.hands)
+
+        return jsonify(success=True)
+
+    if setting_name == "change_mute_hand":
+        value = int(value)
+        learning.mute_hand = value
+        learning.mute_hand = clamp(learning.mute_hand, 0,
+                                                len(learning.mute_handList) - 1)
+        save_profile_settings(mute_hands=learning.mute_hand)
+        return jsonify(success=True)
+
+    if setting_name == "learning_start_point":
+        value = int(value)
+        learning.start_point = value
+        learning.start_point = clamp(learning.start_point, 0,
+                                                  learning.end_point - 1)
+        save_profile_settings(start=learning.start_point,
+                              end=learning.end_point)
+        restart_requests.append((learning, learning_binding))
+
+        return jsonify(success=True)
+
+    if setting_name == "learning_end_point":
+        value = int(value)
+        learning.end_point = value
+        learning.end_point = clamp(learning.end_point, learning.start_point + 1,
+                                                100)
+        save_profile_settings(start=learning.start_point,
+                              end=learning.end_point)
+        restart_requests.append((learning, learning_binding))
+
+        return jsonify(success=True)
+
+    if setting_name == "set_current_time_as_start_point":
+        if not learning.song_tracks:
+            return jsonify(success=False, error="No song loaded")
+        learning.start_point = round(
+            float(learning.current_idx * 100 / float(len(learning.song_tracks))), 3)
+        learning.start_point = clamp(learning.start_point, 0,
+                                                  learning.end_point - 1)
+        save_profile_settings(start=learning.start_point,
+                              end=learning.end_point)
+        restart_requests.append((learning, learning_binding))
+
+        return jsonify(success=True, reload_learning_settings=True)
+
+    if setting_name == "set_current_time_as_end_point":
+        if not learning.song_tracks:
+            return jsonify(success=False, error="No song loaded")
+        learning.end_point = round(
+            float(learning.current_idx * 100 / float(len(learning.song_tracks))), 3)
+        learning.end_point = clamp(learning.end_point, learning.start_point + 1,
+                                                100)
+        save_profile_settings(start=learning.start_point,
+                              end=learning.end_point)
+        restart_requests.append((learning, learning_binding))
+
+        return jsonify(success=True, reload_learning_settings=True)
+
+    if setting_name == "change_handL_color":
+        value = int(value)
+        if learning.is_led_activeL == 1:
+            learning.hand_colorL += value
+            learning.hand_colorL = clamp(learning.hand_colorL, 0,
+                                                    len(learning.hand_colorList) - 1)
+            save_profile_settings(lh_color=learning.hand_colorL)
+
+        return jsonify(success=True, reload_learning_settings=True)
+
+    if setting_name == "change_handR_color":
+        value = int(value)
+        if learning.is_led_activeR == 1:
+            learning.hand_colorR += value
+            learning.hand_colorR = clamp(learning.hand_colorR, 0,
+                                                    len(learning.hand_colorList) - 1)
+            save_profile_settings(rh_color=learning.hand_colorR)
+
+        return jsonify(success=True, reload_learning_settings=True)
+
+    if setting_name == "change_wrong_notes":
+        value = int(value)
+        learning.show_wrong_notes = value
+        save_profile_settings(wrong_notes=learning.show_wrong_notes)
+
+    if setting_name == "change_future_notes":
+        value = int(value)
+        learning.show_future_notes = value
+        save_profile_settings(future_notes=learning.show_future_notes)
+
+    if setting_name == "change_learning_loop":
+        value = int(value == 'true')
+        learning.is_loop_active = value
+        save_profile_settings(loop=learning.is_loop_active)
+        return jsonify(success=True)
+
+    if setting_name == "number_of_mistakes":
+        value = int(value)
+        learning.number_of_mistakes = value
+        save_profile_settings(mistakes=learning.number_of_mistakes)
+        return jsonify(success=True)
+
+    if setting_name == "change_left_led_active":
+        value = int(value == 'true')
+        learning.is_led_activeL = value
+        if value == 0:
+            learning.prev_hand_colorL = learning.hand_colorL
+            learning.hand_colorL = 8
+        else:
+            learning.hand_colorL = learning.prev_hand_colorL
+        save_profile_settings(lh_active=learning.is_led_activeL,
+                              prev_lh_color=learning.prev_hand_colorL,
+                              lh_color=learning.hand_colorL)
+        return jsonify(success=True, reload_learning_settings=True)
+
+    if setting_name == "change_right_led_active":
+        value = int(value == 'true')
+        learning.is_led_activeR = value
+        if value == 0:
+            learning.prev_hand_colorR = learning.hand_colorR
+            learning.hand_colorR = 8
+        else:
+            learning.hand_colorR = learning.prev_hand_colorR
+        save_profile_settings(rh_active=learning.is_led_activeR,
+                              prev_rh_color=learning.prev_hand_colorR,
+                              rh_color=learning.hand_colorR)
+        return jsonify(success=True, reload_learning_settings=True)
+    return jsonify(success=True)
 
 
 @webinterface.route('/api/start_animation', methods=['GET'])
@@ -316,6 +509,16 @@ def get_timezones():
         return jsonify(success=False, error=str(e))
 
 
+_SEQUENCE_SETTING_FIELDS = {
+    "change_sequence_name": "sequence_name",
+    "change_step_value": "next_step",
+    "change_step_activation_method": "control_number",
+}
+_SEQUENCE_FILE_SETTINGS = _SEQUENCE_SETTING_FIELDS.keys() | {
+    "add_sequence", "remove_sequence", "add_step", "remove_step", "save_led_settings_to_step",
+}
+
+
 @webinterface.route('/api/change_setting', methods=['GET'])
 def change_setting():
     setting_name = request.args.get('setting_name')
@@ -326,6 +529,11 @@ def change_setting():
     reload_sequence = True
     if second_value == "no_reload":
         reload_sequence = False
+
+    if setting_name in _SEQUENCE_FILE_SETTINGS:
+        return _change_sequence_file(setting_name, value, second_value, reload_sequence, disable_sequence)
+    if setting_name == "set_sequence":
+        return _select_sequence(value, reload_sequence)
 
     if disable_sequence == "true":
         #menu = app_state.ledsettings.menu
@@ -744,455 +952,6 @@ def change_setting():
         app_state.ledsettings.set_sequence(0, 1, False)
         return jsonify(success=True, reload_sequence=reload_sequence)
 
-    if setting_name == "set_sequence":
-        if int(value) == 0:
-            menu = app_state.ledsettings.menu
-            ledstrip = app_state.ledsettings.ledstrip
-            app_state.ledsettings.__init__(app_state.usersettings)
-            app_state.ledsettings.menu = menu
-            app_state.ledsettings.ledstrip = ledstrip
-            app_state.ledsettings.sequence_active = False
-        else:
-            app_state.ledsettings.set_sequence(int(value) - 1, 0)
-        app_state.ledsettings.incoming_setting_change = True
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "change_sequence_name":
-        sequences_tree = minidom.parse("config/sequences.xml")
-        sequence_to_edit = "sequence_" + str(value)
-
-        sequences_tree.getElementsByTagName(sequence_to_edit)[
-            0].getElementsByTagName("settings")[
-            0].getElementsByTagName("sequence_name")[0].firstChild.nodeValue = str(second_value)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "change_step_value":
-        sequences_tree = minidom.parse("config/sequences.xml")
-        sequence_to_edit = "sequence_" + str(value)
-
-        sequences_tree.getElementsByTagName(sequence_to_edit)[
-            0].getElementsByTagName("settings")[
-            0].getElementsByTagName("next_step")[0].firstChild.nodeValue = str(second_value)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "change_step_activation_method":
-        sequences_tree = minidom.parse("config/sequences.xml")
-        sequence_to_edit = "sequence_" + str(value)
-
-        sequences_tree.getElementsByTagName(sequence_to_edit)[
-            0].getElementsByTagName("settings")[
-            0].getElementsByTagName("control_number")[0].firstChild.nodeValue = str(second_value)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "add_sequence":
-        sequences_tree = minidom.parse("config/sequences.xml")
-
-        sequences_amount = 1
-        while True:
-            if len(sequences_tree.getElementsByTagName("sequence_" + str(sequences_amount))) == 0:
-                break
-            sequences_amount += 1
-
-        settings = sequences_tree.createElement("settings")
-
-        control_number = sequences_tree.createElement("control_number")
-        control_number.appendChild(sequences_tree.createTextNode("0"))
-        settings.appendChild(control_number)
-
-        next_step = sequences_tree.createElement("next_step")
-        next_step.appendChild(sequences_tree.createTextNode("1"))
-        settings.appendChild(next_step)
-
-        sequence_name = sequences_tree.createElement("sequence_name")
-        sequence_name.appendChild(sequences_tree.createTextNode("Sequence " + str(sequences_amount)))
-        settings.appendChild(sequence_name)
-
-        step = sequences_tree.createElement("step_1")
-
-        color = sequences_tree.createElement("color")
-        color.appendChild(sequences_tree.createTextNode("RGB"))
-        step.appendChild(color)
-
-        red = sequences_tree.createElement("Red")
-        red.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(red)
-
-        green = sequences_tree.createElement("Green")
-        green.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(green)
-
-        blue = sequences_tree.createElement("Blue")
-        blue.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(blue)
-
-        light_mode = sequences_tree.createElement("light_mode")
-        light_mode.appendChild(sequences_tree.createTextNode("Normal"))
-        step.appendChild(light_mode)
-
-        element = sequences_tree.createElement("sequence_" + str(sequences_amount))
-        element.appendChild(settings)
-        element.appendChild(step)
-
-        sequences_tree.getElementsByTagName("list")[0].appendChild(element)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-        app_state.ledsettings.incoming_setting_change = True
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "remove_sequence":
-        sequences_tree = minidom.parse("config/sequences.xml")
-
-        # removing sequence node
-        nodes = sequences_tree.getElementsByTagName("sequence_" + str(value))
-        for node in nodes:
-            parent = node.parentNode
-            parent.removeChild(node)
-
-        # changing nodes tag names
-        i = 1
-        for sequence in sequences_tree.getElementsByTagName("list")[0].childNodes:
-            if sequence.nodeType == 1:
-                sequences_tree.getElementsByTagName(sequence.nodeName)[0].tagName = "sequence_" + str(i)
-                i += 1
-
-        pretty_save("config/sequences.xml", sequences_tree)
-        app_state.ledsettings.incoming_setting_change = True
-        return jsonify(success=True, reload_sequence=reload_sequence)
-
-    if setting_name == "add_step":
-        sequences_tree = minidom.parse("config/sequences.xml")
-
-        step_amount = 1
-        while True:
-            if (len(sequences_tree.getElementsByTagName("sequence_" + str(value))[0].getElementsByTagName(
-                    "step_" + str(step_amount))) == 0):
-                break
-            step_amount += 1
-
-        step = sequences_tree.createElement("step_" + str(step_amount))
-
-        color = sequences_tree.createElement("color")
-
-        color.appendChild(sequences_tree.createTextNode("RGB"))
-        step.appendChild(color)
-
-        red = sequences_tree.createElement("Red")
-        red.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(red)
-
-        green = sequences_tree.createElement("Green")
-        green.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(green)
-
-        blue = sequences_tree.createElement("Blue")
-        blue.appendChild(sequences_tree.createTextNode("255"))
-        step.appendChild(blue)
-
-        light_mode = sequences_tree.createElement("light_mode")
-        light_mode.appendChild(sequences_tree.createTextNode("Normal"))
-        step.appendChild(light_mode)
-
-        sequences_tree.getElementsByTagName("sequence_" + str(value))[0].appendChild(step)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-        app_state.ledsettings.incoming_setting_change = True
-        return jsonify(success=True, reload_sequence=reload_sequence, reload_steps_list=True,
-                       set_sequence_step_number=step_amount)
-
-    # remove node list with a tag name "step_" + str(value), and change tag names to maintain order
-    if setting_name == "remove_step":
-
-        second_value = int(second_value)
-        second_value += 1
-
-        sequences_tree = minidom.parse("config/sequences.xml")
-
-        # removing step node
-        nodes = sequences_tree.getElementsByTagName("sequence_" + str(value))[0].getElementsByTagName(
-            "step_" + str(second_value))
-        for node in nodes:
-            parent = node.parentNode
-            parent.removeChild(node)
-
-        # changing nodes tag names
-        i = 1
-        for step in sequences_tree.getElementsByTagName("sequence_" + str(value))[0].childNodes:
-            if step.nodeType == 1 and step.tagName != "settings":
-                sequences_tree.getElementsByTagName("sequence_" + str(value))[0].getElementsByTagName(step.nodeName)[
-                    0].tagName = "step_" + str(i)
-                i += 1
-
-        pretty_save("config/sequences.xml", sequences_tree)
-        app_state.ledsettings.incoming_setting_change = True
-        return jsonify(success=True, reload_sequence=reload_sequence, reload_steps_list=True)
-
-    # saving current led settings as sequence step
-    if setting_name == "save_led_settings_to_step" and second_value != "":
-
-        # remove node and child under "sequence_" + str(value) and "step_" + str(second_value)
-        sequences_tree = minidom.parse("config/sequences.xml")
-
-        second_value = int(second_value)
-        second_value += 1
-
-        nodes = sequences_tree.getElementsByTagName("sequence_" + str(value))[0].getElementsByTagName(
-            "step_" + str(second_value))
-        for node in nodes:
-            parent = node.parentNode
-            parent.removeChild(node)
-
-        # create new step node
-        step = sequences_tree.createElement("step_" + str(second_value))
-
-        # load color mode from app_state.ledsettings and put it into step node
-        color_mode = sequences_tree.createElement("color")
-        color_mode.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.color_mode)))
-        step.appendChild(color_mode)
-
-        # load mode from app_state.ledsettings and put it into step node
-        mode = sequences_tree.createElement("light_mode")
-        mode.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.mode)))
-        step.appendChild(mode)
-
-        # Save mode-specific speed settings
-        if app_state.ledsettings.mode == "Fading":
-            fadingspeed = sequences_tree.createElement("fadingspeed")
-            fadingspeed.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.fadingspeed)))
-            step.appendChild(fadingspeed)
-        elif app_state.ledsettings.mode == "Velocity":
-            velocity_speed = sequences_tree.createElement("velocity_speed")
-            velocity_speed.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.velocity_speed)))
-            step.appendChild(velocity_speed)
-        elif app_state.ledsettings.mode == "Pedal":
-            pedal_speed = sequences_tree.createElement("pedal_speed")
-            pedal_speed.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.pedal_speed)))
-            step.appendChild(pedal_speed)
-
-        # if color_mode is equal to "Single" load color from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Single":
-            red = sequences_tree.createElement("Red")
-            red.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.red)))
-            step.appendChild(red)
-
-            green = sequences_tree.createElement("Green")
-            green.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.green)))
-            step.appendChild(green)
-
-            blue = sequences_tree.createElement("Blue")
-            blue.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.blue)))
-            step.appendChild(blue)
-
-        # if color_mode is equal to "Multicolor" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Multicolor":
-            # load value from app_state.ledsettings.multicolor
-            multicolor = app_state.ledsettings.multicolor
-
-            # loop through multicolor object and add each color to step node
-            # under "sequence_"+str(value) with tag name "color_"+str(i)
-            for i in range(len(multicolor)):
-                color = sequences_tree.createElement("color_" + str(i + 1))
-                new_multicolor = str(multicolor[i])
-                new_multicolor = new_multicolor.replace("[", "")
-                new_multicolor = new_multicolor.replace("]", "")
-
-                color.appendChild(sequences_tree.createTextNode(new_multicolor))
-                step.appendChild(color)
-
-            # same as above but with multicolor_range and "color_range_"+str(i)
-            multicolor_range = app_state.ledsettings.multicolor_range
-            for i in range(len(multicolor_range)):
-                color_range = sequences_tree.createElement("color_range_" + str(i + 1))
-                new_multicolor_range = str(multicolor_range[i])
-
-                new_multicolor_range = new_multicolor_range.replace("[", "")
-                new_multicolor_range = new_multicolor_range.replace("]", "")
-                color_range.appendChild(sequences_tree.createTextNode(new_multicolor_range))
-                step.appendChild(color_range)
-
-        # if color_mode is equal to "Rainbow" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Rainbow":
-            # load values rainbow_offset, rainbow_scale and rainbow_timeshift from app_state.ledsettings and put them into step node under Offset, Scale and Timeshift
-            rainbow_offset = sequences_tree.createElement("Offset")
-            rainbow_offset.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.rainbow_offset)))
-            step.appendChild(rainbow_offset)
-
-            rainbow_scale = sequences_tree.createElement("Scale")
-            rainbow_scale.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.rainbow_scale)))
-            step.appendChild(rainbow_scale)
-
-            rainbow_timeshift = sequences_tree.createElement("Timeshift")
-            rainbow_timeshift.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.rainbow_timeshift)))
-            step.appendChild(rainbow_timeshift)
-
-            rainbow_colormap = sequences_tree.createElement("Colormap")
-            rainbow_colormap.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.rainbow_colormap)))
-            step.appendChild(rainbow_colormap)
-
-        # if color_mode is equal to "VelocityRainbow" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "VelocityRainbow":
-            velocityrainbow_offset = sequences_tree.createElement("Offset")
-            velocityrainbow_offset.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.velocityrainbow_offset)))
-            step.appendChild(velocityrainbow_offset)
-
-            velocityrainbow_scale = sequences_tree.createElement("Scale")
-            velocityrainbow_scale.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.velocityrainbow_scale)))
-            step.appendChild(velocityrainbow_scale)
-
-            velocityrainbow_curve = sequences_tree.createElement("Curve")
-            velocityrainbow_curve.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.velocityrainbow_curve)))
-            step.appendChild(velocityrainbow_curve)
-
-            velocityrainbow_colormap = sequences_tree.createElement("Colormap")
-            velocityrainbow_colormap.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.velocityrainbow_colormap)))
-            step.appendChild(velocityrainbow_colormap)
-
-        # if color_mode is equal to "Speed" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Speed":
-            # load values speed_slowest["red"] etc. from app_state.ledsettings and put them under speed_slowest_red etc
-            speed_slowest_red = sequences_tree.createElement("speed_slowest_red")
-            speed_slowest_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_slowest["red"])))
-            step.appendChild(speed_slowest_red)
-
-            speed_slowest_green = sequences_tree.createElement("speed_slowest_green")
-            speed_slowest_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_slowest["green"])))
-            step.appendChild(speed_slowest_green)
-
-            speed_slowest_blue = sequences_tree.createElement("speed_slowest_blue")
-            speed_slowest_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_slowest["blue"])))
-            step.appendChild(speed_slowest_blue)
-
-            # same as above but with "fastest"
-            speed_fastest_red = sequences_tree.createElement("speed_fastest_red")
-            speed_fastest_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_fastest["red"])))
-            step.appendChild(speed_fastest_red)
-
-            speed_fastest_green = sequences_tree.createElement("speed_fastest_green")
-            speed_fastest_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_fastest["green"])))
-            step.appendChild(speed_fastest_green)
-
-            speed_fastest_blue = sequences_tree.createElement("speed_fastest_blue")
-            speed_fastest_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_fastest["blue"])))
-            step.appendChild(speed_fastest_blue)
-
-            # load "speed_max_notes" and "speed_period_in_seconds" values from app_state.ledsettings
-            # and put them under speed_max_notes and speed_period_in_seconds
-
-            speed_max_notes = sequences_tree.createElement("speed_max_notes")
-            speed_max_notes.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.speed_max_notes)))
-            step.appendChild(speed_max_notes)
-
-            speed_period_in_seconds = sequences_tree.createElement("speed_period_in_seconds")
-            speed_period_in_seconds.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.speed_period_in_seconds)))
-            step.appendChild(speed_period_in_seconds)
-
-        # if color_mode is equal to "Gradient" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Gradient":
-            # load values gradient_start_red etc from app_state.ledsettings and put them under gradient_start_red etc
-            gradient_start_red = sequences_tree.createElement("gradient_start_red")
-            gradient_start_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_start["red"])))
-            step.appendChild(gradient_start_red)
-
-            gradient_start_green = sequences_tree.createElement("gradient_start_green")
-            gradient_start_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_start["green"])))
-            step.appendChild(gradient_start_green)
-
-            gradient_start_blue = sequences_tree.createElement("gradient_start_blue")
-            gradient_start_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_start["blue"])))
-            step.appendChild(gradient_start_blue)
-
-            # same as above but with gradient_end
-            gradient_end_red = sequences_tree.createElement("gradient_end_red")
-            gradient_end_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_end["red"])))
-            step.appendChild(gradient_end_red)
-
-            gradient_end_green = sequences_tree.createElement("gradient_end_green")
-            gradient_end_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_end["green"])))
-            step.appendChild(gradient_end_green)
-
-            gradient_end_blue = sequences_tree.createElement("gradient_end_blue")
-            gradient_end_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.gradient_end["blue"])))
-            step.appendChild(gradient_end_blue)
-
-        # if color_mode is equal to "Scale" load colors from app_state.ledsettings and put it into step node
-        if app_state.ledsettings.color_mode == "Scale":
-            # load values key_in_scale_red etc from app_state.ledsettings and put them under key_in_scale_red etc
-            key_in_scale_red = sequences_tree.createElement("key_in_scale_red")
-            key_in_scale_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_in_scale["red"])))
-            step.appendChild(key_in_scale_red)
-
-            key_in_scale_green = sequences_tree.createElement("key_in_scale_green")
-            key_in_scale_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_in_scale["green"])))
-            step.appendChild(key_in_scale_green)
-
-            key_in_scale_blue = sequences_tree.createElement("key_in_scale_blue")
-            key_in_scale_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_in_scale["blue"])))
-            step.appendChild(key_in_scale_blue)
-
-            # same as above but with key_not_in_scale
-            key_not_in_scale_red = sequences_tree.createElement("key_not_in_scale_red")
-            key_not_in_scale_red.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_not_in_scale["red"])))
-            step.appendChild(key_not_in_scale_red)
-
-            key_not_in_scale_green = sequences_tree.createElement("key_not_in_scale_green")
-            key_not_in_scale_green.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_not_in_scale["green"])))
-            step.appendChild(key_not_in_scale_green)
-
-            key_not_in_scale_blue = sequences_tree.createElement("key_not_in_scale_blue")
-            key_not_in_scale_blue.appendChild(
-                sequences_tree.createTextNode(str(app_state.ledsettings.key_not_in_scale["blue"])))
-            step.appendChild(key_not_in_scale_blue)
-
-            scale_key = sequences_tree.createElement("scale_key")
-            scale_key.appendChild(sequences_tree.createTextNode(str(app_state.ledsettings.scale_key)))
-            step.appendChild(scale_key)
-
-        try:
-            sequences_tree.getElementsByTagName("sequence_" + str(value))[
-                0].insertBefore(step,
-                                sequences_tree.getElementsByTagName("sequence_" + str(value))[
-                                    0].getElementsByTagName("step_" + str(second_value + 1))[0])
-        except:
-            sequences_tree.getElementsByTagName("sequence_" + str(value))[0].appendChild(step)
-
-        pretty_save("config/sequences.xml", sequences_tree)
-
-        app_state.ledsettings.incoming_setting_change = True
-
-        return jsonify(success=True, reload_sequence=reload_sequence, reload_steps_list=True)
-
     if setting_name == "screen_on":
         if int(value) == 0:
             app_state.menu.disable_screen()
@@ -1305,7 +1064,11 @@ def change_setting():
     if setting_name == "save_recording":
         now = datetime.datetime.now()
         current_date = now.strftime("%Y-%m-%d_%H-%M-%S")
-        app_state.saving.save(current_date)
+        try:
+            app_state.saving.save(current_date)
+        except (SongFileError, MutationBlockedError, OSError) as error:
+            status = 503 if isinstance(error, MutationBlockedError) else None
+            return _song_error(error, status, reload_songs=True)
         return jsonify(success=True, reload_songs=True)
 
     if setting_name == "songs_per_page":
@@ -1324,66 +1087,39 @@ def change_setting():
         try:
             current_name = validate_song_filename(value, allowed_extensions={"mid"})
             new_name = validate_song_filename(second_value, allowed_extensions={"mid"})
-            current_path = resolve_song_path(current_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
-            new_path = resolve_song_path(new_name, base_dir=SONGS_DIR, must_exist=False, allowed_extensions={"mid"})
-        except SongFileError as e:
-            return _song_error(e, reload_songs=True)
-
-        if is_bundle_main(current_name):
-            renames = _bundle_renames(current_name, new_name)
-            for _old_path, planned_path in renames:
-                if planned_path.exists():
-                    return jsonify(success=False, reload_songs=True, error=planned_path.name + " already exists")
-            for old_path, planned_path in renames:
-                old_name = old_path.name
-                planned_name = planned_path.name
-                old_path.rename(planned_path)
-                if old_path.suffix.lower() == ".mid":
-                    _rename_song_cache_if_exists(old_name, planned_name)
-        else:
-            if new_path.exists():
-                return jsonify(success=False, reload_songs=True, error=new_name + " already exists")
-            # Check for collisions with associated scores (same name, different extension).
-            # avant de renommer quoi que ce soit.
-            sidecar_renames = [
-                (old_sidecar, new_path.with_suffix(old_sidecar.suffix))
-                for old_sidecar in _sidecar_paths(current_name)
-                if old_sidecar.exists()
-            ]
-            for _old_sidecar, planned_sidecar in sidecar_renames:
-                if planned_sidecar.exists():
-                    return jsonify(success=False, reload_songs=True, error=planned_sidecar.name + " already exists")
-            current_path.rename(new_path)
-            for old_sidecar, planned_sidecar in sidecar_renames:
-                old_sidecar.rename(planned_sidecar)
-            _rename_song_cache_if_exists(current_name, new_name)
-
+            rename_song(current_name, new_name, SONGS_DIR, app_state.profile_manager,
+                        grouped=is_bundle_main(current_name), check_active=_assert_catalog_idle,
+                        rebind=_rebind_catalog_song)
+        except (SongFileError, MutationBlockedError) as error:
+            status = 503 if isinstance(error, MutationBlockedError) else None
+            return _song_error(error, status, reload_songs=True)
         return jsonify(success=True, reload_songs=True)
 
     if setting_name == "remove_song":
         try:
-            song_name = validate_song_filename(value, allowed_extensions={"mid"})
-            song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
-        except SongFileError as e:
-            return _song_error(e, reload_songs=True)
-
-        if is_bundle_main(song_name):
-            for path in bundle_member_paths(song_name, base_dir=SONGS_DIR):
-                old_name = path.name
-                path.unlink()
-                if path.suffix.lower() == ".mid":
-                    _delete_song_cache_if_exists(old_name)
-        else:
-            song_path.unlink()
-            for sidecar in _sidecar_paths(song_name):
-                if sidecar.exists():
-                    sidecar.unlink()
-            _delete_song_cache_if_exists(song_name)
-
+            with catalog_lock:
+                require_catalog_writable(SONGS_DIR)
+                song_name = validate_song_filename(value, allowed_extensions={"mid"})
+                if (Path(SONGS_DIR) / song_name).is_symlink():
+                    raise SongFileError("Cannot remove a linked song")
+                song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True,
+                                              allowed_extensions={"mid"})
+                paths = (bundle_member_paths(song_name, base_dir=SONGS_DIR) if is_bundle_main(song_name)
+                         else [song_path, *(path for path in _sidecar_paths(song_name) if path.exists())])
+                removed = dict.fromkeys(path.name for path in paths if path.suffix.lower() == ".mid")
+                _assert_catalog_idle(removed)
+                for path in paths:
+                    path.unlink()
+                    if path.name in removed:
+                        _delete_song_cache_if_exists(path.name)
+                _rebind_catalog_song(removed)
+        except SongFileError as error:
+            return _song_error(error, reload_songs=True)
         return jsonify(success=True, reload_songs=True)
 
     if setting_name == "download_song":
         try:
+            require_catalog_writable(SONGS_DIR)
             song_name = validate_song_filename(value, allowed_extensions={"mid"})
             song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
         except SongFileError as e:
@@ -1409,6 +1145,7 @@ def change_setting():
 
     if setting_name == "download_sheet_music":
         try:
+            require_catalog_writable(SONGS_DIR)
             song_name = validate_song_filename(value, allowed_extensions={"mid"})
             song_path = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
         except SongFileError as e:
@@ -1430,7 +1167,10 @@ def change_setting():
     if setting_name == "start_midi_play":
         try:
             song_name = validate_song_filename(value, allowed_extensions={"mid"})
-            resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
+            with catalog_lock:
+                source = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True,
+                                           allowed_extensions={"mid"})
+                binding = capture_song_binding(source)
         except SongFileError as e:
             return _song_error(e, reload_songs=True)
         scheduler = app_state.playback_scheduler
@@ -1445,7 +1185,7 @@ def change_setting():
             )
             app_state.playback_scheduler = scheduler
             app_state.saving.playback_scheduler = scheduler
-        app_state.saving.t = threading.Thread(target=scheduler.play, args=(song_name,))
+        app_state.saving.t = threading.Thread(target=scheduler.play, args=(song_name, binding))
         app_state.saving.t.start()
 
         return jsonify(success=True, reload_songs=True)
@@ -1465,10 +1205,13 @@ def change_setting():
     if setting_name == "learning_load_song":
         try:
             song_name = validate_song_filename(value, allowed_extensions={"mid"})
-            resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True, allowed_extensions={"mid"})
+            with catalog_lock:
+                source = resolve_song_path(song_name, base_dir=SONGS_DIR, must_exist=True,
+                                           allowed_extensions={"mid"})
+                binding = capture_song_binding(source)
         except SongFileError as e:
             return _song_error(e, reload_learning_settings=True)
-        app_state.learning.t = threading.Thread(target=app_state.learning.load_midi, args=(song_name,))
+        app_state.learning.t = threading.Thread(target=app_state.learning.load_midi, args=(song_name, binding))
         app_state.learning.t.start()
 
         return jsonify(success=True, reload_learning_settings=True)
@@ -1485,310 +1228,18 @@ def change_setting():
 
         return jsonify(success=True)
 
-    if setting_name == "change_practice":
-        app_state.learning.practice = clamp(int(value), 0, len(app_state.learning.practiceList) - 1)
-        # Update tempo for current song
+    if setting_name in LEARNING_SETTING_ACTIONS:
+        restart_requests = []
         try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "practice", app_state.learning.practice)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True)
-
-    if setting_name == "change_tempo":
-        value = int(value)
-        app_state.learning.set_tempo = value
-        app_state.learning.set_tempo = clamp(app_state.learning.set_tempo, 10, 200)
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "tempo", app_state.learning.set_tempo)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-
-        return jsonify(success=True)
-
-    if setting_name == "change_hands":
-        value = int(value)
-        app_state.learning.hands = value
-        app_state.learning.hands = clamp(app_state.learning.hands, 0, len(app_state.learning.handsList) - 1)
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "hands", app_state.learning.hands)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-
-        return jsonify(success=True)
-
-    if setting_name == "change_mute_hand":
-        value = int(value)
-        app_state.learning.mute_hand = value
-        app_state.learning.mute_hand = clamp(app_state.learning.mute_hand, 0,
-                                                len(app_state.learning.mute_handList) - 1)
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "mute_hands", app_state.learning.mute_hand)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True)
-
-    if setting_name == "learning_start_point":
-        value = int(value)
-        app_state.learning.start_point = value
-        app_state.learning.start_point = clamp(app_state.learning.start_point, 0,
-                                                  app_state.learning.end_point - 1)
-        # Update start point for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "start", app_state.learning.start_point)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "end", app_state.learning.end_point)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        app_state.learning.restart_learning()
-
-        return jsonify(success=True)
-
-    if setting_name == "learning_end_point":
-        value = int(value)
-        app_state.learning.end_point = value
-        app_state.learning.end_point = clamp(app_state.learning.end_point, app_state.learning.start_point + 1,
-                                                100)
-        # Update start point for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "start", app_state.learning.start_point)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "end", app_state.learning.end_point)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        app_state.learning.restart_learning()
-
-        return jsonify(success=True)
-
-    if setting_name == "set_current_time_as_start_point":
-        if not app_state.learning.song_tracks:
-            return jsonify(success=False, error="No song loaded")
-        app_state.learning.start_point = round(
-            float(app_state.learning.current_idx * 100 / float(len(app_state.learning.song_tracks))), 3)
-        app_state.learning.start_point = clamp(app_state.learning.start_point, 0,
-                                                  app_state.learning.end_point - 1)
-        # Update start point for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "start", app_state.learning.start_point)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "end", app_state.learning.end_point)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        app_state.learning.restart_learning()
-
-        return jsonify(success=True, reload_learning_settings=True)
-
-    if setting_name == "set_current_time_as_end_point":
-        if not app_state.learning.song_tracks:
-            return jsonify(success=False, error="No song loaded")
-        app_state.learning.end_point = round(
-            float(app_state.learning.current_idx * 100 / float(len(app_state.learning.song_tracks))), 3)
-        app_state.learning.end_point = clamp(app_state.learning.end_point, app_state.learning.start_point + 1,
-                                                100)
-        # Update start point for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "start", app_state.learning.start_point)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "end", app_state.learning.end_point)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        app_state.learning.restart_learning()
-
-        return jsonify(success=True, reload_learning_settings=True)
-
-    if setting_name == "change_handL_color":
-        value = int(value)
-        if app_state.learning.is_led_activeL == 1:
-            app_state.learning.hand_colorL += value
-            app_state.learning.hand_colorL = clamp(app_state.learning.hand_colorL, 0,
-                                                    len(app_state.learning.hand_colorList) - 1)
-            # Update LED setting for current song
-            try:
-                profile_id = getattr(app_state, 'current_profile_id', None)
-                # Only update if a profile is selected and we know the song name
-                if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                    # Use ProfileManager directly if available
-                    pm = getattr(app_state, 'profile_manager', None)
-                    if pm:
-                        updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "lh_color", app_state.learning.hand_colorL)
-            except Exception as e:
-                logger.warning(f"Failed to update learning section: {e}")
-
-        return jsonify(success=True, reload_learning_settings=True)
-
-    if setting_name == "change_handR_color":
-        value = int(value)
-        if app_state.learning.is_led_activeR == 1:
-            app_state.learning.hand_colorR += value
-            app_state.learning.hand_colorR = clamp(app_state.learning.hand_colorR, 0,
-                                                    len(app_state.learning.hand_colorList) - 1)
-            # Update LED setting for current song
-            try:
-                profile_id = getattr(app_state, 'current_profile_id', None)
-                # Only update if a profile is selected and we know the song name
-                if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                    # Use ProfileManager directly if available
-                    pm = getattr(app_state, 'profile_manager', None)
-                    if pm:
-                        updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "rh_color", app_state.learning.hand_colorR)
-            except Exception as e:
-                logger.warning(f"Failed to update learning section: {e}")
-
-        return jsonify(success=True, reload_learning_settings=True)
-
-    if setting_name == "change_wrong_notes":
-        value = int(value)
-        app_state.learning.show_wrong_notes = value
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "wrong_notes", app_state.learning.show_wrong_notes)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-
-    if setting_name == "change_future_notes":
-        value = int(value)
-        app_state.learning.show_future_notes = value
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "future_notes", app_state.learning.show_future_notes)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-
-    if setting_name == "change_learning_loop":
-        value = int(value == 'true')
-        app_state.learning.is_loop_active = value
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "loop", app_state.learning.is_loop_active)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True)
-
-    if setting_name == "number_of_mistakes":
-        value = int(value)
-        app_state.learning.number_of_mistakes = value
-        # Update tempo for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "mistakes", app_state.learning.number_of_mistakes)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True)
-
-    if setting_name == "change_left_led_active":
-        value = int(value == 'true')
-        app_state.learning.is_led_activeL = value
-        if value == 0:
-            app_state.learning.prev_hand_colorL = app_state.learning.hand_colorL
-            app_state.learning.hand_colorL = 8
-        else:
-            app_state.learning.hand_colorL = app_state.learning.prev_hand_colorL
-        # Update LED setting for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "lh_active", app_state.learning.is_led_activeL)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "prev_lh_color", app_state.learning.prev_hand_colorL)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "lh_color", app_state.learning.hand_colorL)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True, reload_learning_settings=True)
-
-    if setting_name == "change_right_led_active":
-        value = int(value == 'true')
-        app_state.learning.is_led_activeR = value
-        if value == 0:
-            app_state.learning.prev_hand_colorR = app_state.learning.hand_colorR
-            app_state.learning.hand_colorR = 8
-        else:
-            app_state.learning.hand_colorR = app_state.learning.prev_hand_colorR
-        # Update LED setting for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "rh_active", app_state.learning.is_led_activeR)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "prev_rh_color", app_state.learning.prev_hand_colorR)
-                    updated = pm.update_learning_setting(int(profile_id), app_state.learning.current_song_name, "rh_color", app_state.learning.hand_colorR)
-        except Exception as e:
-            logger.warning(f"Failed to update learning section: {e}")
-        return jsonify(success=True, reload_learning_settings=True)
+            with catalog_lock:
+                response = _change_loaded_learning_setting(setting_name, value, restart_requests)
+        except SongFileError as error:
+            return _song_error(error, reload_learning_settings=True)
+        except MutationBlockedError as error:
+            return _song_error(error, 503, reload_learning_settings=True)
+        for learning, binding in restart_requests:
+            learning.restart_learning(expected_binding=binding)
+        return response
 
     if setting_name == "connect_to_wifi":
         logger.info("Controller: connecting to wifi")
@@ -2261,32 +1712,33 @@ def get_playback_status():
     })
 
 
-@webinterface.route('/api/get_learning_status', methods=['GET'])
 def get_learning_status():
     # Update learning settings for current song from DB in case we changed the song
     try:
-        profile_id = getattr(app_state, 'current_profile_id', None)
-        # Only update if a profile is selected and we know the song name
-        if profile_id and hasattr(app_state.learning, 'current_song_name') and app_state.learning.current_song_name:
-            # Use ProfileManager directly if available
-            pm = getattr(app_state, 'profile_manager', None)
-            if pm:
-                section_list = pm.get_learning_settings(int(profile_id), app_state.learning.current_song_name)
-                app_state.learning.is_loop_active = section_list["loop"]
-                app_state.learning.practice = section_list["practice"]
-                app_state.learning.hands = section_list["hands"]
-                app_state.learning.mute_hand = section_list["mute_hands"]
-                app_state.learning.show_wrong_notes = section_list["wrong_notes"]
-                app_state.learning.show_future_notes = section_list["future_notes"]
-                app_state.learning.number_of_mistakes = section_list["mistakes"]
-                app_state.learning.start_point = section_list["start"]
-                app_state.learning.end_point = section_list["end"]
-                app_state.learning.hand_colorR = section_list["rh_color"]
-                app_state.learning.hand_colorL = section_list["lh_color"]
-                app_state.learning.prev_hand_colorR = section_list["prev_rh_color"]
-                app_state.learning.prev_hand_colorL = section_list["prev_lh_color"]
-                app_state.learning.is_led_activeR = section_list["rh_active"]
-                app_state.learning.is_led_activeL = section_list["lh_active"]
+        with catalog_lock:
+            profile_id = getattr(app_state, 'current_profile_id', None)
+            learning_song = getattr(app_state.learning, 'current_song_name', None)
+            if profile_id and learning_song:
+                # Use ProfileManager directly if available
+                pm = getattr(app_state, 'profile_manager', None)
+                if pm:
+                    section_list = pm.get_learning_settings(int(profile_id), learning_song,
+                                                            song_binding=getattr(app_state.learning, 'song_binding', None))
+                    app_state.learning.is_loop_active = section_list["loop"]
+                    app_state.learning.practice = section_list["practice"]
+                    app_state.learning.hands = section_list["hands"]
+                    app_state.learning.mute_hand = section_list["mute_hands"]
+                    app_state.learning.show_wrong_notes = section_list["wrong_notes"]
+                    app_state.learning.show_future_notes = section_list["future_notes"]
+                    app_state.learning.number_of_mistakes = section_list["mistakes"]
+                    app_state.learning.start_point = section_list["start"]
+                    app_state.learning.end_point = section_list["end"]
+                    app_state.learning.hand_colorR = section_list["rh_color"]
+                    app_state.learning.hand_colorL = section_list["lh_color"]
+                    app_state.learning.prev_hand_colorR = section_list["prev_rh_color"]
+                    app_state.learning.prev_hand_colorL = section_list["prev_lh_color"]
+                    app_state.learning.is_led_activeR = section_list["rh_active"]
+                    app_state.learning.is_led_activeL = section_list["lh_active"]
     except Exception as e:
         logger.warning(f"Failed to get learning status: {e}")
     response = {"loading": app_state.learning.loading,
@@ -2319,9 +1771,12 @@ def get_song_list_setting():
 
 @webinterface.route('/api/get_songs', methods=['GET'])
 def get_songs():
-    _migrate_legacy_colon_song_files()
+    try:
+        require_catalog_writable(SONGS_DIR)
+    except SongFileError as error:
+        return _song_error(error)
     listing = list_songs_page(
-        'Songs/',
+        SONGS_DIR,
         page=request.args.get('page'),
         length=request.args.get('length'),
         sortby=request.args.get('sortby'),
@@ -2538,56 +1993,139 @@ def switch_ports():
     return jsonify(success=True, reload_ports=True)
 
 
+def _select_sequence(value, reload_sequence):
+    settings = app_state.ledsettings
+    try:
+        index = sequence_store.parse_index(value, "sequence", allow_zero=True)
+        if index == 0:
+            menu, ledstrip = settings.menu, settings.ledstrip
+            settings.__init__(app_state.usersettings)
+            settings.menu, settings.ledstrip = menu, ledstrip
+            settings.sequence_active = False
+        elif settings.set_sequence(index - 1, 0, raise_lookup_errors=True) is False:
+            return jsonify(success=False, error="Invalid sequence data"), 500
+    except sequence_store.SequenceInputError as error:
+        return jsonify(success=False, error=str(error)), 404
+    except sequence_store.SequenceFileError as error:
+        return jsonify(success=False, error=str(error)), 500
+
+    settings.incoming_setting_change = True
+    return jsonify(success=True, reload_sequence=reload_sequence)
+
+
+def _sequence_step_fields(settings):
+    color_mode = settings.color_mode
+    light_mode = settings.mode
+    fields = {"color": color_mode, "light_mode": light_mode}
+    speed_field = {"Fading": "fadingspeed", "Velocity": "velocity_speed", "Pedal": "pedal_speed"}.get(light_mode)
+    if speed_field is not None:
+        fields[speed_field] = getattr(settings, speed_field)
+
+    if color_mode == "Single":
+        fields.update(Red=settings.red, Green=settings.green, Blue=settings.blue)
+    elif color_mode == "Multicolor":
+        fields.update(
+            (f"color_{index}", ", ".join(map(str, color)))
+            for index, color in enumerate(settings.multicolor, 1)
+        )
+        fields.update(
+            (f"color_range_{index}", ", ".join(map(str, note_range)))
+            for index, note_range in enumerate(settings.multicolor_range, 1)
+        )
+    elif color_mode == "Rainbow":
+        fields.update(Offset=settings.rainbow_offset, Scale=settings.rainbow_scale,
+                      Timeshift=settings.rainbow_timeshift, Colormap=settings.rainbow_colormap)
+    elif color_mode == "VelocityRainbow":
+        fields.update(Offset=settings.velocityrainbow_offset, Scale=settings.velocityrainbow_scale,
+                      Curve=settings.velocityrainbow_curve, Colormap=settings.velocityrainbow_colormap)
+    elif color_mode == "Speed":
+        for tag in ("speed_slowest", "speed_fastest"):
+            color = getattr(settings, tag)
+            fields.update((f"{tag}_{channel}", color[channel]) for channel in ("red", "green", "blue"))
+        fields.update(speed_max_notes=settings.speed_max_notes,
+                      speed_period_in_seconds=settings.speed_period_in_seconds)
+    elif color_mode == "Gradient":
+        for tag in ("gradient_start", "gradient_end"):
+            color = getattr(settings, tag)
+            fields.update((f"{tag}_{channel}", color[channel]) for channel in ("red", "green", "blue"))
+    elif color_mode == "Scale":
+        for tag in ("key_in_scale", "key_not_in_scale"):
+            color = getattr(settings, tag)
+            fields.update((f"{tag}_{channel}", color[channel]) for channel in ("red", "green", "blue"))
+        fields["scale_key"] = settings.scale_key
+    return fields
+
+
+def _change_sequence_file(setting, value, second_value, reload_sequence, disable_sequence):
+    response = {"success": True, "reload_sequence": reload_sequence}
+    try:
+        with sequence_store.edit() as document:
+            if setting == "add_sequence":
+                document.add_sequence()
+            else:
+                number = sequence_store.parse_index(value, "sequence")
+                sequence = document.sequence(number)
+                if setting in _SEQUENCE_SETTING_FIELDS:
+                    document.set_setting(sequence, _SEQUENCE_SETTING_FIELDS[setting], second_value)
+                elif setting == "remove_sequence":
+                    document.remove_sequence(sequence)
+                elif setting == "add_step":
+                    response["set_sequence_step_number"] = document.add_step(sequence)
+                    response["reload_steps_list"] = True
+                else:
+                    index = sequence_store.parse_index(second_value, "step", allow_zero=True)
+                    step = document.step(sequence, index + 1)
+                    if setting == "remove_step":
+                        document.remove_step(sequence, step)
+                    else:
+                        document.replace_step(sequence, step, _sequence_step_fields(app_state.ledsettings))
+                    response["reload_steps_list"] = True
+    except sequence_store.SequenceInputError as error:
+        return jsonify(success=False, error=str(error)), 400
+    except sequence_store.SequenceFileError as error:
+        return jsonify(success=False, error=str(error)), 500
+
+    if disable_sequence == "true":
+        app_state.ledsettings.sequence_active = False
+    if setting not in _SEQUENCE_SETTING_FIELDS:
+        app_state.ledsettings.incoming_setting_change = True
+    return jsonify(response)
+
+
 @webinterface.route('/api/get_sequences', methods=['GET'])
 def get_sequences():
-    response = {}
-    sequences_list = []
-    sequences_tree = minidom.parse("config/sequences.xml")
-    i = 0
-    while True:
-        try:
-            i += 1
-            sequences_list.append(
-                sequences_tree.getElementsByTagName("sequence_" + str(i))[0].getElementsByTagName(
-                    "sequence_name")[
-                    0].firstChild.nodeValue)
-        except:
-            break
-    response["sequences_list"] = sequences_list
-    response["sequence_number"] = app_state.ledsettings.sequence_number
-
-    return jsonify(response)
+    try:
+        names = sequence_store.read().names()
+    except sequence_store.SequenceFileError:
+        names = []
+    return jsonify(sequences_list=names, sequence_number=app_state.ledsettings.sequence_number)
 
 
 @webinterface.route('/api/get_steps_list', methods=['GET'])
 def get_steps_list():
-    response = {}
-    sequence = request.args.get('sequence')
-    sequences_tree = minidom.parse("config/sequences.xml")
-    steps_list = []
-    i = 0
-
-    sequence_nodes = sequences_tree.getElementsByTagName("sequence_" + str(sequence))
-    if not sequence_nodes:
-        return jsonify(success=False, error="Unknown sequence"), 404
-
-    for step in sequence_nodes[0].childNodes:
-        if step.nodeType == 1:
-            if step.nodeName == "settings":
-                response["control_number"] = step.getElementsByTagName("control_number")[0].firstChild.nodeValue
-                response["next_step"] = step.getElementsByTagName("next_step")[0].firstChild.nodeValue
-            else:
-                steps_list.append(step.nodeName)
-
-    response["steps_list"] = steps_list
-    return jsonify(response)
+    try:
+        number = sequence_store.parse_index(request.args.get("sequence"), "sequence")
+        document = sequence_store.read()
+        return jsonify(document.steps(document.sequence(number)))
+    except sequence_store.SequenceInputError as error:
+        return jsonify(success=False, error=str(error)), 404
+    except sequence_store.SequenceFileError as error:
+        return jsonify(success=False, error=str(error)), 500
 
 
 @webinterface.route('/api/set_step_properties', methods=['GET'])
 def set_step_properties():
-    sequence = request.args.get('sequence')
-    step = request.args.get('step')
-    app_state.ledsettings.set_sequence(sequence, step, True)
+    sequence = request.args.get("sequence")
+    step = request.args.get("step")
+    try:
+        sequence_store.parse_index(sequence, "sequence", allow_zero=True)
+        sequence_store.parse_index(step, "step", allow_zero=True)
+        if app_state.ledsettings.set_sequence(sequence, step, True, raise_lookup_errors=True) is False:
+            return jsonify(success=False, error="Invalid sequence data"), 500
+    except sequence_store.SequenceInputError as error:
+        return jsonify(success=False, error=str(error)), 404
+    except sequence_store.SequenceFileError as error:
+        return jsonify(success=False, error=str(error)), 500
     app_state.ledsettings.incoming_setting_change = True
     return jsonify(success=True)
 
@@ -2650,14 +2188,14 @@ def get_colormap_gradients():
 # ---------------------- Profiles & Highscores API ----------------------
 @webinterface.route('/api/get_profiles', methods=['GET'])
 def api_get_profiles():
-    if not hasattr(app_state, 'profile_manager'):
+    if app_state.profile_manager is None:
         return jsonify({"profiles": []})
     profiles = app_state.profile_manager.get_profiles()
     return jsonify({"profiles": profiles})
 
 @webinterface.route('/api/create_profile', methods=['POST'])
 def api_create_profile():
-    if not hasattr(app_state, 'profile_manager'):
+    if app_state.profile_manager is None:
         abort(500, description="Profile manager not initialized")
     data = request.get_json(silent=True) or {}
     name = data.get('name', '').strip()
@@ -2665,6 +2203,10 @@ def api_create_profile():
         return jsonify(success=False, error="Name required"), 400
     try:
         profile_id = app_state.profile_manager.create_profile(name)
+    except SongFileError as error:
+        return _song_error(error)
+    except MutationBlockedError as error:
+        return _song_error(error, 503)
     except ValueError as ve:
         return jsonify(success=False, error=str(ve)), 400
     except Exception as e:
@@ -2674,7 +2216,7 @@ def api_create_profile():
 
 @webinterface.route('/api/delete_profile', methods=['POST'])
 def api_delete_profile():
-    if not hasattr(app_state, 'profile_manager'):
+    if app_state.profile_manager is None:
         abort(500, description="Profile manager not initialized")
     data = request.get_json(silent=True) or {}
     try:
@@ -2687,13 +2229,17 @@ def api_delete_profile():
         if getattr(app_state, 'current_profile_id', None) == profile_id:
             app_state.current_profile_id = None
         return jsonify(success=True)
+    except SongFileError as error:
+        return _song_error(error)
+    except MutationBlockedError as error:
+        return _song_error(error, 503)
     except Exception as e:
         logger.warning(f"Failed deleting profile {profile_id}: {e}")
         return jsonify(success=False, error="Internal error"), 500
 
 @webinterface.route('/api/get_highscores', methods=['GET'])
 def api_get_highscores():
-    if not hasattr(app_state, 'profile_manager'):
+    if app_state.profile_manager is None:
         abort(500, description="Profile manager not initialized")
     profile_id = request.args.get('profile_id')
     if not profile_id:
@@ -2707,7 +2253,7 @@ def api_get_highscores():
 
 @webinterface.route('/api/update_highscore', methods=['POST'])
 def api_update_highscore():
-    if not hasattr(app_state, 'profile_manager'):
+    if app_state.profile_manager is None:
         abort(500, description="Profile manager not initialized")
     data = request.get_json(silent=True) or {}
     try:
@@ -2716,7 +2262,16 @@ def api_update_highscore():
         new_score = int(data.get('score'))
     except (TypeError, ValueError):
         return jsonify(success=False, error="Invalid payload"), 400
-    changed = app_state.profile_manager.update_highscore(profile_id, song_name, new_score)
+    try:
+        with catalog_lock:
+            song_name = validate_song_filename(song_name, allowed_extensions={"mid"})
+            binding = capture_song_binding(Path(app_state.profile_manager.songs_dir).absolute() / song_name)
+            changed = app_state.profile_manager.update_highscore(
+                profile_id, song_name, new_score, song_binding=binding)
+    except SongFileError as error:
+        return _song_error(error)
+    except MutationBlockedError as error:
+        return _song_error(error, 503)
     return jsonify(success=True, updated=changed)
 
 # ========== Port Manager Helper Functions ==========
@@ -2992,13 +2547,6 @@ def delete_port_connection():
     success = delete_midi_port_connection(source, destination)
     return jsonify({'success': success})
 
-
-def pretty_print(dom):
-    return '\n'.join([line for line in dom.toprettyxml(indent=' ' * 4).split('\n') if line.strip()])
-
-def pretty_save(file_path, sequences_tree):
-    with open(file_path, "w", encoding="utf8") as outfile:
-        outfile.write(pretty_print(sequences_tree))
 
 # Track currently selected profile on the backend for use by learning logic
 @webinterface.route('/api/set_current_profile', methods=['POST'])

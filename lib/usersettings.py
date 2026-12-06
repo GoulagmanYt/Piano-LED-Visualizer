@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 from functools import reduce
+from lib.activation_guard import validation_active, validation_quiescing
 from lib.log_setup import logger
 
 
@@ -103,9 +104,11 @@ class UserSettings:
         elem.text = str(value)
         self.pending_changes = True
 
-    def save_changes(self):
+    def save_changes(self, *, during_quiesce=False):
         with self._lock:
             if not self.pending_changes:
+                return
+            if validation_active() and not (during_quiesce and validation_quiescing()):
                 return
             directory = os.path.dirname(os.path.abspath(self.CONFIG_FILE))
             fd, temporary = tempfile.mkstemp(prefix='.settings-', dir=directory)

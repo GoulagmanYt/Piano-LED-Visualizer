@@ -118,9 +118,19 @@ def load_learning_cache(song_name, source_path):
         return None
 
 
-def save_learning_cache(song_name, source_path, cache_data):
+def save_learning_cache(song_name, source_path, cache_data, *, song_binding=None):
     """Atomically write a cache; callers may ignore OSError/ValueError failures."""
-    source, cache, target = _paths(song_name, source_path)
+    from lib.activation_guard import ensure_mutations_allowed
+    from lib.song_rename import capture_song_binding, catalog_lock, validate_song_binding
+
+    with catalog_lock:
+        source, cache, target = _paths(song_name, source_path)
+        ensure_mutations_allowed(source.parent.parent)
+        if song_binding is None:
+            song_binding = capture_song_binding(source)
+        else:
+            validate_song_binding(source, song_binding)
+        cache.mkdir(exist_ok=True)
     data = {"song_tempo": cache_data["song_tempo"],
             "ticks_per_beat": cache_data["ticks_per_beat"],
             "notes_time": list(cache_data["notes_time"]),
@@ -133,7 +143,6 @@ def save_learning_cache(song_name, source_path, cache_data):
     encoded = json.dumps(document, ensure_ascii=True, allow_nan=False).encode("utf-8")
     if len(encoded) > MAX_CACHE_BYTES:
         raise ValueError("Learning cache exceeds size limit")
-    cache.mkdir(exist_ok=True)
     temporary = None
     try:
         descriptor, temporary = tempfile.mkstemp(prefix=".learning-", suffix=".tmp", dir=cache)
@@ -141,8 +150,12 @@ def save_learning_cache(song_name, source_path, cache_data):
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, target)
-        temporary = None
+        with catalog_lock:
+            ensure_mutations_allowed(source.parent.parent)
+            validate_song_binding(source, song_binding)
+            _, _, target = _paths(song_name, source)
+            os.replace(temporary, target)
+            temporary = None
     finally:
         if temporary is not None:
             os.unlink(temporary)

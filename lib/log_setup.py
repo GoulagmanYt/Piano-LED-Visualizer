@@ -4,6 +4,7 @@ import queue
 import sys
 import os
 from pathlib import Path
+from lib.activation_guard import validation_active
 
 # Create a custom logger
 logger = logging.getLogger("my_app")
@@ -15,6 +16,7 @@ logger.setLevel(logging.DEBUG)
 console_handler = logging.StreamHandler()
 log_path = Path(os.environ.get('PLV_LOG_PATH', str(Path(__file__).resolve().parents[1] / 'visualizer.log')))
 file_handler = RotatingFileHandler(log_path, maxBytes=500000, backupCount=10, delay=True)
+file_handler.addFilter(lambda record: not validation_active())
 
 # Set the level for handlers
 console_handler.setLevel(logging.DEBUG)

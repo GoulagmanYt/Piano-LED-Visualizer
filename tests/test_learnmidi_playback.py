@@ -254,7 +254,8 @@ def test_source_replaced_during_parsing_does_not_poison_cache(player, song_path,
 
     monkeypatch.setattr(learnmidi.mido, "MidiFile", replace_after_parse)
     player.load_midi("study.mid")
-    assert player.loading == 4
+    assert player.loading == 5
+    assert not player.is_loaded_midi
     assert not (song_path.parent / "cache" / "study.mid.p").exists()
 
 

@@ -6,11 +6,14 @@ import os
 import subprocess
 import threading
 import time
+import tempfile
+from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
 import mido
 import numpy as np
 
+from lib.activation_guard import MutationBlockedError, ensure_mutations_allowed, validation_active
 from lib.broadcast_outbox import BroadcastOutbox
 from lib.functions import clamp, fastColorWipe, get_note_position
 from lib.learning_cache import load_learning_cache, save_learning_cache
@@ -19,7 +22,8 @@ from lib.learning_timeline import merge_learning_tracks
 from lib.log_setup import logger
 from lib.rpi_drivers import Color
 from lib.score_manager import ScoreManager
-from lib.song_file_security import resolve_song_path
+from lib.song_file_security import SongFileError, resolve_song_path
+from lib.song_rename import capture_song_binding, catalog_lock, require_catalog_writable, validate_song_binding
 from webinterface import app_state
 
 
@@ -41,7 +45,8 @@ def compute_notes_time(mid):
 score_logger = logging.getLogger("score_logger")
 score_logger.setLevel(logging.INFO)
 score_logger.propagate = False
-file_handler = RotatingFileHandler("score_log.txt", maxBytes=5000000, backupCount=3)
+file_handler = RotatingFileHandler("score_log.txt", maxBytes=5000000, backupCount=3, delay=True)
+file_handler.addFilter(lambda record: not validation_active())
 file_handler.setLevel(logging.INFO)
 formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 file_handler.setFormatter(formatter)
@@ -139,6 +144,7 @@ class LearnMIDI:
         self.song_hands = []
         self.ticks_per_beat = 240
         self.is_loaded_midi = {}
+        self.song_binding = None
         self.is_started_midi = False
         self.learning_state = "stopped"
         self._state_lock = threading.RLock()
@@ -205,24 +211,27 @@ class LearnMIDI:
         self.mute_hand = clamp(self.mute_hand, 0, len(self.mute_handList) - 1)
         self.usersettings.change_setting_value("mute_hand", self.mute_hand)
 
-    def restart_learning(self):
+    def restart_learning(self, *, expected_binding=None):
         if self.is_started_midi:
-            self.stop_learning()
+            if self.stop_learning(expected_binding=expected_binding) is False:
+                return
             worker = getattr(self, "_learning_thread", None) or self.t
             if worker and worker is not threading.current_thread():
                 worker.join(timeout=2)
                 if worker.is_alive():
                     logger.warning("Learning restart deferred: previous worker is still stopping")
                     return
-            self.t = threading.Thread(target=self.learn_midi)
+            self.t = threading.Thread(target=self.learn_midi, kwargs={"expected_binding": expected_binding})
             self.t.start()
 
-    def stop_learning(self):
+    def stop_learning(self, *, expected_binding=None):
         stop_event = getattr(self, "stop_event", None)
         if stop_event is None:
             stop_event = threading.Event()
             self.stop_event = stop_event
-        with self._state_lock:
+        with catalog_lock, self._state_lock:
+            if expected_binding is not None and self.song_binding is not expected_binding:
+                return False
             self._stop_cleanups = getattr(self, "_stop_cleanups", 0) + 1
             self.learning_state = "stopping"
             self.is_started_midi = False
@@ -249,7 +258,7 @@ class LearnMIDI:
                     except Exception as e:
                         logger.debug(f"Learning MIDI panic send failed: {e}")
         finally:
-            with self._state_lock:
+            with catalog_lock, self._state_lock:
                 self._stop_cleanups -= 1
         logger.info("learning_midi transition=stopping")
 
@@ -309,33 +318,37 @@ class LearnMIDI:
             self.hand_colorL = clamp(self.hand_colorL, 0, len(self.hand_colorList) - 1)
             self.usersettings.change_setting_value("hand_colorL", self.hand_colorL)
 
-    def load_song_from_cache(self, song_path):
-        try:
-            source = resolve_song_path(song_path, must_exist=True, allowed_extensions={"mid"})
-        except (ValueError, OSError):
-            return False
-        cache = load_learning_cache(song_path, source)
-        if cache is None or "song_hands" not in cache:
-            return False
-        self.song_tempo = cache['song_tempo']
-        self.ticks_per_beat = cache['ticks_per_beat']
-        self.song_tracks = cache['song_tracks']
-        self.song_hands = cache['song_hands']
-        self.notes_time = cache['notes_time']
-        self.loading = 4
-        return True
+    def catalog_song(self):
+        with self._state_lock:
+            if self._learning_thread is not None or self.is_started_midi or getattr(self, "_stop_cleanups", 0):
+                return getattr(self, "current_song_name", None)
+        return None
 
-    def load_midi(self, song_path):
-        try:
-            source = resolve_song_path(song_path, must_exist=True, allowed_extensions={"mid"})
-        except (ValueError, OSError) as error:
-            logger.warning("Cannot load learning song: %s", error)
-            self.loading = 5
-            return
+    def rebind_catalog_song(self, renames, songs_dir):
+        with self._state_lock:
+            original = getattr(self, "current_song_name", None)
+            if original not in renames:
+                return
+            destination = renames[original]
+            self.current_song_name = destination
+            self.is_loaded_midi.pop(original, None)
+            if destination is None:
+                self.song_binding = None
+                self.loading = 0
+            else:
+                self.song_binding = capture_song_binding(Path(songs_dir) / destination)
+                self.is_loaded_midi[destination] = True
+
+    def load_midi(self, song_path, song_binding=None):
         with self._load_lock:
-            with self._state_lock:
-                self._load_initializing = True
             try:
+                with catalog_lock, self._state_lock:
+                    source = resolve_song_path(song_path, must_exist=True, allowed_extensions={"mid"})
+                    if song_binding is None:
+                        song_binding = capture_song_binding(source)
+                    else:
+                        validate_song_binding(source, song_binding)
+                    self._load_initializing = True
                 self.stop_learning()
                 owner = self._learning_thread
                 if owner is threading.current_thread():
@@ -344,94 +357,78 @@ class LearnMIDI:
                     owner.join(timeout=2)
                     if owner.is_alive():
                         raise RuntimeError("Previous learning worker is still stopping")
-                with self._state_lock:
-                    self.loading = 1
-                    self._load_initializing = False
-                self._load_midi(song_path, source)
-            except (OSError, RuntimeError) as error:
+                self.loading = 1
+                self._load_midi(song_path, source, song_binding)
+            except (OSError, RuntimeError, ValueError, EOFError) as error:
                 logger.warning("Cannot replace learning song: %s", error)
                 self.loading = 5
             finally:
                 with self._state_lock:
                     self._load_initializing = False
 
-    def _load_midi(self, song_path, source):
-        self.is_loaded_midi.clear()
-        self.is_loaded_midi[song_path] = True
-        # Remember currently loaded song for highscore tracking
-        try:
+    def _load_midi(self, song_path, source, song_binding):
+        data = load_learning_cache(song_path, source)
+        cache_hit = data is not None and "song_hands" in data
+        if not cache_hit:
+            logger.info("Learning cache not found")
+            mid = mido.MidiFile(source, clip=True)
+            self.loading = 2
+            tracks, hands = merge_learning_tracks(mid)
+            self.loading = 3
+            data = {
+                "song_tempo": get_tempo(mid), "ticks_per_beat": mid.ticks_per_beat,
+                "song_tracks": tracks, "song_hands": hands, "notes_time": compute_notes_time(mid),
+            }
+
+        with catalog_lock, self._state_lock:
+            validate_song_binding(source, song_binding)
+            self.is_loaded_midi.clear()
+            self.is_loaded_midi[song_path] = True
             self.current_song_name = song_path
-        except Exception:
-            self.current_song_name = song_path
-        self.loading = 1  # 1 = Load..
-        # Update learning settings for current song
-        try:
-            profile_id = getattr(app_state, 'current_profile_id', None)
-            # Only update if a profile is selected and we know the song name
-            if profile_id:
-                # Use ProfileManager directly if available
-                pm = getattr(app_state, 'profile_manager', None)
-                if pm:
-                    section_list = pm.get_learning_settings(int(profile_id), self.current_song_name)
-                    app_state.learning.is_loop_active = section_list["loop"]
-                    app_state.learning.practice = section_list["practice"]
-                    app_state.learning.hands = section_list["hands"]
-                    app_state.learning.mute_hand = section_list["mute_hands"]
-                    app_state.learning.show_wrong_notes = section_list["wrong_notes"]
-                    app_state.learning.show_future_notes = section_list["future_notes"]
-                    app_state.learning.number_of_mistakes = section_list["mistakes"]
-                    app_state.learning.set_tempo = section_list["tempo"]
-                    app_state.learning.start_point = section_list["start"]
-                    app_state.learning.end_point = section_list["end"]
-                    app_state.learning.hand_colorR = section_list["rh_color"]
-                    app_state.learning.hand_colorL = section_list["lh_color"]
-                    app_state.learning.prev_hand_colorR = section_list["prev_rh_color"]
-                    app_state.learning.prev_hand_colorL = section_list["prev_lh_color"]
-                    app_state.learning.is_led_activeL = section_list["lh_active"]
-                    app_state.learning.is_led_activeR = section_list["rh_active"]
-        except Exception as e:
-            logger.warning(f"Failed to fetch learning section: {e}")
-        # Load song from cache
-        if self.load_song_from_cache(song_path):
-            return
-        logger.info("Cache not found")
+            self.song_binding = song_binding
+            self.song_tempo = data["song_tempo"]
+            self.ticks_per_beat = data["ticks_per_beat"]
+            self.song_tracks = data["song_tracks"]
+            self.song_hands = data["song_hands"]
+            self.notes_time = data["notes_time"]
+            self._apply_loaded_profile()
+            self.loading = 4
 
-        try:
-            # Load the midi file
-            source_stat = source.stat()
-            mid = mido.MidiFile(source, clip=True)  # clip=True fixes some midi files
-
-            # Get tempo and Ticks per beat
-            self.song_tempo = get_tempo(mid)
-            self.ticks_per_beat = mid.ticks_per_beat
-
-            # Musical hand roles must not overwrite MIDI protocol channels.
-            self.loading = 2  # 2 = Proces
-            self.loading = 3  # 3 = Merge
-            self.song_tracks, self.song_hands = merge_learning_tracks(mid)
-            self.notes_time.clear()
-            self.notes_time.extend(compute_notes_time(mid))
-
+        if not cache_hit:
             fastColorWipe(self.ledstrip.strip, True, self.ledsettings)
-
-            # Save to cache
             try:
-                current_stat = source.stat()
-                if ((source_stat.st_mtime_ns, source_stat.st_size)
-                        == (current_stat.st_mtime_ns, current_stat.st_size)):
-                    save_learning_cache(song_path, source, {
-                        'song_tempo': self.song_tempo, 'ticks_per_beat': self.ticks_per_beat,
-                        'notes_time': self.notes_time, 'song_tracks': self.song_tracks,
-                        'song_hands': self.song_hands,
-                    })
-            except (OSError, ValueError) as error:
+                save_learning_cache(song_path, source, data, song_binding=song_binding)
+            except (OSError, ValueError, MutationBlockedError) as error:
                 logger.warning("Learning cache unavailable; song remains playable: %s", error)
 
-            self.loading = 4  # 4 = Done
-        except Exception as e:
-            logger.warning(e)
-            self.loading = 5  # 5 = Error!
-            self.is_loaded_midi.clear()
+
+    def _apply_loaded_profile(self):
+        profile_id = app_state.current_profile_id
+        profile_manager = app_state.profile_manager
+        if not profile_id or profile_manager is None:
+            return
+
+        try:
+            settings = profile_manager.get_learning_settings(
+                int(profile_id), self.current_song_name, song_binding=self.song_binding)
+            self.is_loop_active = settings["loop"]
+            self.practice = settings["practice"]
+            self.hands = settings["hands"]
+            self.mute_hand = settings["mute_hands"]
+            self.show_wrong_notes = settings["wrong_notes"]
+            self.show_future_notes = settings["future_notes"]
+            self.number_of_mistakes = settings["mistakes"]
+            self.set_tempo = settings["tempo"]
+            self.start_point = settings["start"]
+            self.end_point = settings["end"]
+            self.hand_colorR = settings["rh_color"]
+            self.hand_colorL = settings["lh_color"]
+            self.prev_hand_colorR = settings["prev_rh_color"]
+            self.prev_hand_colorL = settings["prev_lh_color"]
+            self.is_led_activeL = settings["lh_active"]
+            self.is_led_activeR = settings["rh_active"]
+        except Exception as error:
+            logger.warning("Failed to fetch learning section: %s", error)
 
     # predict future notes in MIDI messages
     def predict_future_notes(self, starting_note, ending_note, notes_to_press):
@@ -536,8 +533,18 @@ class LearnMIDI:
         if self.show_wrong_notes and wrong_notes:
             self._output_strip.show()
 
-    def learn_midi(self):
-        with self._state_lock:
+    def learn_midi(self, *, expected_binding=None):
+        with catalog_lock, self._state_lock:
+            if expected_binding is not None and self.song_binding is not expected_binding:
+                return
+            try:
+                require_catalog_writable(Path("Songs"))
+                if self.song_binding is not None:
+                    validate_song_binding(self.song_binding.path, self.song_binding)
+            except SongFileError as error:
+                logger.warning("Cannot start learning: %s", error)
+                self.loading = 5
+                return
             owner = getattr(self, "_learning_thread", None)
             silencing = getattr(self.midiports, "is_silencing_output", None)
             if callable(silencing) and silencing():
@@ -584,7 +591,7 @@ class LearnMIDI:
                         if view is not None:
                             view.close()
                 finally:
-                    with self._state_lock:
+                    with catalog_lock, self._state_lock:
                         self.pending_software_notes.clear()
                         self.is_started_midi = False
                         self.learning_state = final_state
@@ -924,7 +931,8 @@ class LearnMIDI:
                     # Use ProfileManager directly if available
                     pm = getattr(app_state, 'profile_manager', None)
                     if pm:
-                        updated = pm.update_highscore(int(profile_id), self.current_song_name, new_score)
+                        updated = pm.update_highscore(int(profile_id), self.current_song_name, new_score,
+                                                      song_binding=self.song_binding)
                         if updated:
                             # Notify UI via websocket to update the highscore cell dynamically
                             self.socket_send.append(json.dumps({
@@ -970,14 +978,23 @@ class LearnMIDI:
                 except Exception as e:
                     score_logger.error(f"Error preparing/sending session summary: {e}")
     def convert_midi_to_abc(self, midi_file):
-        if not os.path.isfile('Songs/' + midi_file.replace(".mid", ".abc")):
-            # subprocess.call(['midi2abc',  'Songs/' + midi_file, '-o', 'Songs/' + midi_file.replace(".mid", ".abc")])
+        with catalog_lock:
+            source = resolve_song_path(midi_file, must_exist=True, allowed_extensions={"mid"})
+            binding = capture_song_binding(source)
+            target = source.with_suffix(".abc")
+            if os.path.lexists(target):
+                return
+            ensure_mutations_allowed(source.parent.parent)
+        with tempfile.TemporaryDirectory(prefix=".sheet-", dir=source.parent) as temporary:
+            output = Path(temporary) / "sheet.abc"
             try:
-                subprocess.check_output(
-                    ['midi2abc', 'Songs/' + midi_file, '-o', 'Songs/' + midi_file.replace(".mid", ".abc")])
-            except Exception as e:
-                # check if e contains the string 'No such file or directory'
-                if 'No such file or directory' in str(e):
-                    logger.info("midi2abc not found")
-        else:
-            logger.info("file already converted")
+                subprocess.run(["midi2abc", str(source), "-o", str(output)],
+                               stdout=subprocess.DEVNULL, check=True)
+            except FileNotFoundError:
+                logger.info("midi2abc not found")
+                return
+            with catalog_lock:
+                ensure_mutations_allowed(source.parent.parent)
+                validate_song_binding(source, binding)
+                if not os.path.lexists(target):
+                    output.rename(target)

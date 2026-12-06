@@ -3,6 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from lib import colormaps as cmap
+from lib.activation_guard import validation_active
 from lib.functions import startup_animation, fastColorWipe
 from lib.learnmidi import LearnMIDI
 from lib.ledsettings import LedSettings
@@ -70,24 +71,6 @@ class ComponentInitializer:
     def setup_components(self):
         logger.info(self.args)
         
-        # Move platform operations to background threads (non-blocking)
-        def disable_midi_scripts():
-            if not self.args.skipupdate:
-                try:
-                    self.platform.disable_system_midi_scripts()
-                except Exception as e:
-                    logger.warning(f"Error disabling system MIDI scripts: {e}")
-        
-        def install_midi2abc():
-            try:
-                self.platform.install_midi2abc()
-            except Exception as e:
-                logger.warning(f"Error installing midi2abc: {e}")
-        
-        # Start platform operations in background
-        threading.Thread(target=disable_midi_scripts, daemon=True).start()
-        threading.Thread(target=install_midi2abc, daemon=True).start()
-
         cmap.gradients.update(cmap.load_colormaps())
         # Build lightweight previews for all available gradients (used by web UI)
         cmap.ensure_colormap_previews()
@@ -122,12 +105,30 @@ class ComponentInitializer:
         self.midiports.last_activity = time.time()
         self.hotspot.hotspot_script_time = time.time()
 
-        # Start MIDI device monitoring for auto-connection
-        self.midiports.start_midi_monitor()
+        if not validation_active():
+            self.start_background_workers()
 
-        t = threading.Thread(
-            target=startup_animation,
-            args=(self.ledstrip, self.ledsettings, 3800, self.midiports),
-            daemon=True,
-        )
-        t.start()
+
+    def start_background_workers(self):
+        if hasattr(self.platform, "check_and_enable_spi"):
+            self.platform.check_and_enable_spi()
+
+        def disable_midi_scripts():
+            try:
+                self.platform.disable_system_midi_scripts()
+            except Exception as error:
+                logger.warning("Error disabling system MIDI scripts: %s", error)
+
+        def install_midi2abc():
+            try:
+                self.platform.install_midi2abc()
+            except Exception as error:
+                logger.warning("Error installing midi2abc: %s", error)
+
+        if not self.args.skipupdate:
+            threading.Thread(target=disable_midi_scripts, daemon=True).start()
+        threading.Thread(target=install_midi2abc, daemon=True).start()
+        self.midiports.start_midi_monitor()
+        threading.Thread(target=startup_animation,
+                         args=(self.ledstrip, self.ledsettings, 3800, self.midiports),
+                         daemon=True).start()

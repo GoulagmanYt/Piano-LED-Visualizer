@@ -97,7 +97,7 @@ def bundle_member_paths(filename, base_dir="Songs"):
 
     members = []
     for path in songs_dir.iterdir():
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         if not path.name.startswith(expected_prefix):
             continue

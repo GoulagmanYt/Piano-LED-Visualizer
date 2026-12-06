@@ -132,7 +132,7 @@ class TestMenuLCDRefactor(unittest.TestCase):
     def test_update_sequence_list_does_not_call_update_songs(self):
         menu = self._create_mock_menu()
         menu.update_songs = MagicMock()
-        with patch("lib.menulcd.minidom.parse", side_effect=Exception("skip actual file")):
+        with patch("lib.menulcd.minidom.parse", side_effect=FileNotFoundError("skip actual file")):
             menu.update_sequence_list()
         menu.update_songs.assert_not_called()
 

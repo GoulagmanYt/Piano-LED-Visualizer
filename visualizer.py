@@ -7,8 +7,15 @@ import signal
 import threading
 import time
 import math
+from pathlib import Path
 
+from lib.activation_guard import startup_writes_allowed, validation_active
 from lib.argument_parser import ArgumentParser
+from lib.profile_manager import ProfileManager
+from lib.song_file_security import SongFileError
+from lib.song_rename import catalog_lock, recover_song_rename
+from webinterface import app_state
+from webinterface.views_api import _migrate_legacy_colon_song_files
 from lib.component_initializer import ComponentInitializer
 from lib.functions import fastColorWipe, screensaver, \
     manage_idle_animation, stop_animations, piano_connected_animation
@@ -47,9 +54,16 @@ class VisualizerApp:
         self.component_initializer = None
         signal.signal(signal.SIGTERM, self.handle_shutdown)
         signal.signal(signal.SIGINT, self.handle_shutdown)
-        self.fh = None
+        self.fh = self._writers_lock = None
         self.ensure_singleton()
-        os.chdir(sys.path[0])
+        os.chdir(Path(__file__).resolve().parent)
+        if not startup_writes_allowed():
+            raise RuntimeError("The updater has not authorized this service start")
+
+        app_state.runtime_ready = not validation_active()
+        app_state.profile_manager = ProfileManager()
+        if app_state.runtime_ready:
+            self._initialize_catalog()
 
         # State tracking
         self.last_sustain = 0
@@ -63,10 +77,6 @@ class VisualizerApp:
         self.component_initializer.__init__(self.args)
         self.ci.menu.shutdown_event = self.stop_event
         self.ci.midiports.on_input_connected = self.handle_input_connected
-        
-        # Check and enable SPI if running on Raspberry Pi
-        if hasattr(self.ci.platform, 'check_and_enable_spi'):
-            self.ci.platform.check_and_enable_spi()
         
         self.color_mode = ColorMode(self.ci.ledsettings.color_mode,
                                     self.ci.ledsettings)
@@ -191,6 +201,7 @@ class VisualizerApp:
         self.stop_event.set()
         ci = self.ci
         if ci is None:
+            self._release_process_locks()
             return
         menu = getattr(ci, 'menu', None)
         if menu is not None:
@@ -213,7 +224,10 @@ class VisualizerApp:
                     incomplete.append(label)
                 continue
             try:
-                released = cleanup() is not False
+                if label == "settings":
+                    released = cleanup(during_quiesce=app_state.runtime_ready) is not False
+                else:
+                    released = cleanup() is not False
                 if component is strip:
                     strip_released = released
                 if not released:
@@ -230,8 +244,7 @@ class VisualizerApp:
             GPIO.cleanup()
         else:
             logger.warning("GPIO cleanup deferred: LED/DMA owner has not released the output")
-        if self.fh is not None:
-            self.fh.close()
+        self._release_process_locks()
         if incomplete:
             logger.warning("Shutdown incomplete; resources retained or cleanup failed: %s", ', '.join(incomplete))
         else:
@@ -240,6 +253,9 @@ class VisualizerApp:
     def _housekeeping_loop(self):
         # Blocking LCD/screensaver, disk and network operations stay off render.
         while not self.stop_event.is_set():
+            if validation_active():
+                self.stop_event.wait(0.1)
+                continue
             ci = self.ci
             now = time.time()
             try:
@@ -261,12 +277,32 @@ class VisualizerApp:
             self.stop_event.wait(0.1 if getattr(self, 'state_manager', None) and self.state_manager.is_active_use() else 0.05)
 
     def ensure_singleton(self):
-        self.fh = open(os.path.realpath(__file__), 'r')
+        source = Path(__file__).resolve()
         try:
+            self._writers_lock = (source.parent / ".plv-writers.lock").open("a")
+            fcntl.flock(self._writers_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Retain exclusion against installations that predate the stable lock.
+            self.fh = source.open("r")
             fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except Exception as error:
-            logger.warning(f"[ensure_singleton] Unexpected exception occurred: {error}")
+            self._release_process_locks()
             raise RuntimeError("Another visualizer already owns the process lock") from error
+
+
+    def _release_process_locks(self):
+        for name in ("fh", "_writers_lock"):
+            handle = getattr(self, name, None)
+            if handle is not None:
+                handle.close()
+                setattr(self, name, None)
+
+    def _initialize_catalog(self):
+        with catalog_lock:
+            try:
+                recover_song_rename(Path("Songs"), app_state.profile_manager)
+                _migrate_legacy_colon_song_files(Path("Songs"), app_state.profile_manager)
+            except (SongFileError, OSError) as error:
+                logger.warning("Song catalog requires attention: %s", error)
 
     def run(self):
         import gc
@@ -275,6 +311,16 @@ class VisualizerApp:
         gc_idle_cleaned = True
 
         ci = self.ci
+        if not app_state.runtime_ready:
+            while validation_active():
+                if self.stop_event.wait(0.1):
+                    return
+            if self.stop_event.is_set():
+                return
+            self._initialize_catalog()
+            ci.start_background_workers()
+            app_state.runtime_ready = True
+            self.web_interface_manager.start_websocket()
         platform = ci.platform
         self._housekeeping_thread = threading.Thread(
             target=self._housekeeping_loop, name="housekeeping", daemon=True

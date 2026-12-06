@@ -170,6 +170,34 @@ class TestMidiPlaybackScheduler(unittest.TestCase):
 
         midi_file.assert_not_called()
 
+
+    def test_play_refuses_new_song_during_error_cleanup(self):
+        midiports = FakeMidiPorts()
+        saving = FakeSaving()
+        scheduler = MidiPlaybackScheduler(midiports, saving, FakeMenu(), None, None)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def cleanup():
+            if threading.current_thread() is worker:
+                entered.set()
+                if not release.wait(2):
+                    raise AssertionError("playback cleanup was not released")
+
+        with patch("lib.midi_playback_scheduler.mido.MidiFile", side_effect=FileNotFoundError), \
+             patch.object(scheduler, "_clear_file_queue", side_effect=cleanup):
+            worker = threading.Thread(target=scheduler.play, args=("first.mid",))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(scheduler.catalog_song(), "first.mid")
+                self.assertFalse(scheduler.play("second.mid"))
+                self.assertEqual(scheduler.catalog_song(), "first.mid")
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertIsNone(scheduler.catalog_song())
+
     def test_playback_uses_reliable_by_default_without_rtp_scheduling(self):
         midiports = FakeMidiPorts()
         saving = FakeSaving()

@@ -5,7 +5,9 @@ import uuid
 from urllib.parse import urlsplit
 
 import time
+from lib.activation_guard import MutationBlockedError, ensure_mutations_allowed, validation_active
 from lib.log_setup import logger
+from lib.song_rename import catalog_lock, require_catalog_writable
 from lib.song_file_security import SongFileError, resolve_song_path, validate_song_filename
 
 ALLOWED_EXTENSIONS = {'mid', 'musicxml', 'mxl', 'xml', 'abc'}
@@ -53,10 +55,14 @@ def block_cross_site_requests():
 
 @webinterface.before_request
 def before_request():
-    excluded_routes = ['/api/get_homepage_data', '/api/get_system_time', '/api/get_led_power']
+    if ((validation_active() or not app_state.runtime_ready)
+            and request.endpoint not in {"api_health", "api_update_status", "static"}):
+        return jsonify(success=False, error="Updates are being validated. Try again after validation finishes."), 503
+    excluded_routes = ['/api/get_homepage_data', '/api/get_system_time', '/api/get_led_power',
+                       '/api/health', '/api/update_status']
 
     # Check if the current request path is in the excluded_routes list
-    if request.path not in excluded_routes:
+    if request.path not in excluded_routes and app_state.menu is not None:
         app_state.menu.last_activity = time.time()
         app_state.menu.is_idle_animation_running = False
         # Update state manager for user activity
@@ -120,16 +126,19 @@ def save_upload_atomically(file, song_path):
     tmp_path = song_path.with_name(f".{song_path.name}.{uuid.uuid4().hex}.part")
     try:
         file.save(str(tmp_path))
-        try:
-            os.link(tmp_path, song_path)
-        except FileExistsError:
-            return False
-        except OSError:
-            # Filesystem without hard links: fall back to a checked rename.
-            if song_path.exists():
+        with catalog_lock:
+            ensure_mutations_allowed(song_path.parent.parent)
+            require_catalog_writable(song_path.parent)
+            try:
+                os.link(tmp_path, song_path)
+            except FileExistsError:
                 return False
-            os.replace(tmp_path, song_path)
-        return True
+            except OSError:
+                # The interlock excludes other application publishers.
+                if os.path.lexists(song_path):
+                    return False
+                os.replace(tmp_path, song_path)
+            return True
     finally:
         try:
             os.unlink(tmp_path)
@@ -158,6 +167,8 @@ def upload_file():
 
         try:
             saved = save_upload_atomically(file, song_path)
+        except (SongFileError, MutationBlockedError) as e:
+            return jsonify(success=False, error=str(e), song_name=filename), getattr(e, "status_code", 503)
         except OSError as e:
             logger.warning("Upload of %s failed: %s", filename, e)
             return jsonify(success=False, error="could not save file: " + (e.strerror or str(e)),

@@ -1,11 +1,14 @@
 import threading
 import time
 from enum import Enum
+from pathlib import Path
 
 import mido
 
 from lib.functions import clear_ledstrip_state, fastColorWipe
 from lib.log_setup import logger
+from lib.song_file_security import SongFileError, validate_song_filename
+from lib.song_rename import catalog_lock, require_catalog_writable, validate_song_binding
 from lib.reliable_midi_playback_client import (
     DEFAULT_START_DELAY_MS,
     ReliableMidiPlaybackClient,
@@ -32,7 +35,7 @@ class MidiPlaybackScheduler:
         self.ledsettings = ledsettings
         self.ledstrip = ledstrip
         self.state = PlaybackState.STOPPED
-        self.current_song = None
+        self.current_song = self._catalog_song = None
         self.stop_event = threading.Event()
         self._lock = threading.RLock()
         self.reliable_client_factory = reliable_client_factory or ReliableMidiPlaybackClient.from_settings
@@ -47,7 +50,7 @@ class MidiPlaybackScheduler:
 
     def stop(self):
         handle = None
-        with self._lock:
+        with catalog_lock, self._lock:
             self._stop_cleanup_pending += 1
             was_active = self.state in (PlaybackState.RUNNING, PlaybackState.STOPPING)
             try:
@@ -59,7 +62,6 @@ class MidiPlaybackScheduler:
                 self._clear_file_queue()
                 handle = self._reliable_handle
                 self._reliable_handle = None
-                self.current_song = None
             except Exception:
                 self._stop_cleanup_pending -= 1
                 raise
@@ -71,22 +73,38 @@ class MidiPlaybackScheduler:
             try:
                 self._send_playback_panic()
             finally:
-                with self._lock:
+                with catalog_lock, self._lock:
                     self._stop_cleanup_pending -= 1
+                    if self.current_song is None and not self._stop_cleanup_pending:
+                        self._catalog_song = None
                     if not was_active and not self._stop_cleanup_pending:
                         self.stop_event.clear()
                         self.state = PlaybackState.STOPPED
                     logger.info("midi_playback transition=stopped")
 
-    def play(self, song_path):
+    def catalog_song(self):
         with self._lock:
+            return self._catalog_song
+
+    def play(self, song_path, song_binding=None):
+        with catalog_lock, self._lock:
             silencing = getattr(self.midiports, 'is_silencing_output', None)
             panic_pending = callable(silencing) and silencing() is True
-            already_active = (self.state in (PlaybackState.RUNNING, PlaybackState.STOPPING)
+            already_active = (self._catalog_song is not None
+                              or self.state in (PlaybackState.RUNNING, PlaybackState.STOPPING)
                               or self._stop_cleanup_pending > 0 or panic_pending)
             if not already_active:
+                try:
+                    song_path = validate_song_filename(song_path, allowed_extensions={"mid"})
+                    require_catalog_writable(Path("Songs"))
+                    if song_binding is not None:
+                        validate_song_binding(Path("Songs") / song_path, song_binding)
+                except SongFileError as error:
+                    self.last_error = str(error)
+                    logger.warning("Cannot start playback: %s", error)
+                    return False
                 self.state = PlaybackState.RUNNING
-                self.current_song = song_path
+                self.current_song = self._catalog_song = song_path
                 self.stop_event.clear()
                 self.saving.is_playing_midi.clear()
                 self.saving.is_playing_midi[song_path] = True
@@ -98,11 +116,10 @@ class MidiPlaybackScheduler:
             self._show_message(song_path, "Already playing")
             return False
 
-        self._show_message("Playing: ", song_path)
-        if self.ledstrip is not None and self.ledsettings is not None:
-            fastColorWipe(self.ledstrip.strip, True, self.ledsettings)
-
         try:
+            self._show_message("Playing: ", song_path)
+            if self.ledstrip is not None and self.ledsettings is not None:
+                fastColorWipe(self.ledstrip.strip, True, self.ledsettings)
             mid = mido.MidiFile("Songs/" + song_path)
             compiled = compile_midi_messages(mid)
             return self._play_reliable(song_path, compiled)
@@ -116,19 +133,23 @@ class MidiPlaybackScheduler:
             logger.warning(e)
             return False
         finally:
-            self._clear_file_queue()
-            if self.ledstrip is not None:
-                try:
-                    clear_ledstrip_state(self.ledstrip)
-                except Exception as e:
-                    logger.debug(f"LED cleanup failed: {e}")
-            with self._lock:
-                self._reliable_handle = None
-                self.saving.is_playing_midi.clear()
-                self.current_song = None
-                self.stop_event.clear()
-                if self.state != PlaybackState.ERROR:
-                    self.state = PlaybackState.STOPPED
+            try:
+                self._clear_file_queue()
+                if self.ledstrip is not None:
+                    try:
+                        clear_ledstrip_state(self.ledstrip)
+                    except Exception as error:
+                        logger.debug("LED cleanup failed: %s", error)
+            finally:
+                with catalog_lock, self._lock:
+                    self._reliable_handle = None
+                    self.saving.is_playing_midi.clear()
+                    self.current_song = None
+                    if not self._stop_cleanup_pending:
+                        self._catalog_song = None
+                    self.stop_event.clear()
+                    if self.state != PlaybackState.ERROR:
+                        self.state = PlaybackState.STOPPED
 
     def _play_reliable(self, song_path, compiled):
         try:

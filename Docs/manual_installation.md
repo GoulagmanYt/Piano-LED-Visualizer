@@ -68,11 +68,47 @@ sudo /usr/local/sbin/plv-admin update
 
 On an older installation without this helper, an existing administrator can run
 `sudo python3 scripts/reliable_update.py --project-dir /home/Piano-LED-Visualizer`
-from the project directory (or use `.venv/bin/python` if present). The updater
-backs up user data, stops the service before installing dependencies, and
-attempts to restore the old revision and its dependencies if activation fails.
-A rollback depends on package availability; keep a separate backup of the SD
-card and user data. See [RTP-MIDI stability](rtpmidi_stability.md) and
+from the project directory (or use `.venv/bin/python` if present).
+
+The updater refuses to proceed while a song rename is pending. Restart the
+visualizer to let it finish a verified rename before trying again. The updater
+stops the service and confirms its writers are idle before taking a snapshot.
+The candidate serves health checks during activation while persistent user
+changes are paused. If activation fails, the updater stops the candidate,
+restores the previous revision and exact managed file set, verifies SQLite,
+and restarts the previous service.
+
+If the updater is interrupted during activation, run the saved recovery command
+with the service's Python interpreter. It resumes recovery before releasing the
+mutation gate. If recovery cannot verify writer shutdown or the snapshot,
+inspect the update status in `/var/lib/piano-led-visualizer/update-status.json`.
+
+```bash
+sudo /home/Piano-LED-Visualizer/.venv/bin/python -I \
+  /var/lib/piano-led-visualizer/reliable-update-recovery.py \
+  --project-dir /home/Piano-LED-Visualizer --recover
+```
+
+Use `sudo python3 -I` in place of the venv interpreter for a system Python
+installation.
+
+For a planned downgrade after a successful update, run the updater as an
+administrator with the service's interpreter and add `--downgrade REVISION`.
+Choose a locally available earlier revision with the activation compatibility
+check. The updater stops writers, snapshots the current state and runs the
+target's settings, song and profile readers against a copy. A compatible
+downgrade carries over current changes, including completed song renames and
+practice settings. A refused downgrade restarts the current revision with its
+data intact.
+
+```bash
+sudo /home/Piano-LED-Visualizer/.venv/bin/python -I \
+  /home/Piano-LED-Visualizer/scripts/reliable_update.py \
+  --project-dir /home/Piano-LED-Visualizer --downgrade REVISION
+```
+
+Recovery depends on package availability. Keep a separate backup of the SD card
+and user data. See [RTP-MIDI stability](rtpmidi_stability.md) and
 [Wi-Fi setup](wifi_setup.md) for additional diagnostics.
 
 **Hardware validation:** package installation, SPI and RTP-MIDI behavior should

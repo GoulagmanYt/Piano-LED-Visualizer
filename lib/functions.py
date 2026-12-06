@@ -65,13 +65,15 @@ def shift(lst, num_shifts):
     return lst[num_shifts:] + lst[:num_shifts]
 
 
-def play_midi(song_path, midiports, saving, menu, ledsettings, ledstrip):
+def play_midi(song_path, midiports, saving, menu, ledsettings, ledstrip, song_binding=None):
     scheduler = getattr(saving, "playback_scheduler", None)
     if scheduler is None:
         from lib.midi_playback_scheduler import MidiPlaybackScheduler
         scheduler = MidiPlaybackScheduler(midiports, saving, menu, ledsettings, ledstrip)
         saving.playback_scheduler = scheduler
-    return scheduler.play(song_path)
+    if song_binding is None:
+        return scheduler.play(song_path)
+    return scheduler.play(song_path, song_binding)
 
 
 def stop_midi_playback(midiports, saving, menu=None, ledsettings=None, ledstrip=None, scheduler=None, join_timeout=1.0):

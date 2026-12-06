@@ -1,7 +1,7 @@
 import ast
 import time
-from xml.dom import minidom
 
+from lib import sequence_store
 from lib.functions import fastColorWipe, find_between, clamp, get_note_position, clear_ledstrip_state
 from lib.rpi_drivers import Color
 
@@ -355,46 +355,47 @@ class LedSettings:
     def get_adjacent_colors(self):
         return str(self.adjacent_red) + ", " + str(self.adjacent_green) + ", " + str(self.adjacent_blue)
 
-    def set_sequence(self, sequence, step, direct_step=False):
+    def set_sequence(self, sequence, step, direct_step=False, *, raise_lookup_errors=False):
         try:
-            if int(step) == 0 or direct_step is True:
-                if direct_step:
-                    self.step_number = int(step) + 1
-                else:
-                    self.step_number = 1
-                self.sequences_tree = minidom.parse("config/sequences.xml")
-
-                self.sequence_number = str(int(sequence) + 1)
-
-                self.next_step = self.sequences_tree.getElementsByTagName("sequence_" + str(self.sequence_number))[
-                    0].getElementsByTagName("next_step")[0].firstChild.nodeValue
-                self.control_number = self.sequences_tree.getElementsByTagName("sequence_" + str(self.sequence_number))[
-                    0].getElementsByTagName("control_number")[0].firstChild.nodeValue
-                self.count_steps = 1
-                # if(direct_step == False):
-                self.sequence_active = True
-                self.sequence_active_name = sequence
+            requested_step = int(step)
+            load_sequence = requested_step == 0 or direct_step
+            if load_sequence:
+                sequence_number = int(sequence) + 1
+                step_number = requested_step + 1 if direct_step else 1
+                document = sequence_store.read()
+                sequence_node = document.sequence(sequence_number)
+                step_node = document.step(sequence_node, step_number)
+                next_step = sequence_node.getElementsByTagName("next_step")[0].firstChild.nodeValue
+                control_number = sequence_node.getElementsByTagName("control_number")[0].firstChild.nodeValue
+                count_steps = 0
                 while True:
                     try:
-                        temp_step = self.sequences_tree.getElementsByTagName("sequence_" + str(self.sequence_number))[
-                            0].getElementsByTagName("step_" + str(self.count_steps))[0].getElementsByTagName("color")[
-                            0].firstChild.nodeValue
-                        self.count_steps += 1
-                    except:
-                        self.count_steps -= 1
+                        candidate = document.step(sequence_node, count_steps + 1)
+                        if candidate.getElementsByTagName("color")[0].firstChild is None:
+                            break
+                    except (sequence_store.SequenceInputError, IndexError):
                         break
+                    count_steps += 1
             else:
-                self.step_number += 1
-                if self.step_number > self.count_steps:
-                    self.step_number = 1
-            self.color_mode = \
-                self.sequences_tree.getElementsByTagName("sequence_" + str(self.sequence_number))[
-                    0].getElementsByTagName(
-                    "step_" + str(self.step_number))[0].getElementsByTagName("color")[0].firstChild.nodeValue
-            self.mode = \
-                self.sequences_tree.getElementsByTagName("sequence_" + str(self.sequence_number))[
-                    0].getElementsByTagName(
-                    "step_" + str(self.step_number))[0].getElementsByTagName("light_mode")[0].firstChild.nodeValue
+                step_number = self.step_number + 1
+                if step_number > self.count_steps:
+                    step_number = 1
+                sequence_node = self.sequences_tree.getElementsByTagName(f"sequence_{self.sequence_number}")[0]
+                step_node = sequence_node.getElementsByTagName(f"step_{step_number}")[0]
+
+            color_mode = step_node.getElementsByTagName("color")[0].firstChild.nodeValue
+            mode = step_node.getElementsByTagName("light_mode")[0].firstChild.nodeValue
+            if load_sequence:
+                self.sequences_tree = document.tree
+                self.sequence_number = str(sequence_number)
+                self.next_step = next_step
+                self.control_number = control_number
+                self.count_steps = count_steps
+                self.sequence_active = True
+                self.sequence_active_name = sequence
+            self.step_number = step_number
+            self.color_mode = color_mode
+            self.mode = mode
 
             if self.mode == "Fading":
                 try:
@@ -641,7 +642,11 @@ class LedSettings:
                     except:
                         break
             self.incoming_setting_change = True
-        except:
+        except (sequence_store.SequenceInputError, sequence_store.SequenceFileError):
+            if raise_lookup_errors:
+                raise
+            return False
+        except Exception:
             return False
 
     def change_backlight_brightness(self, value):

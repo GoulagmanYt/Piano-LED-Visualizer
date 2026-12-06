@@ -61,11 +61,14 @@ class WebInterfaceManager:
             )
             processThread.start()
 
-            processThread = threading.Thread(
-                target=web_mod.start_server,
-                args=(self.websocket_loop,),
-                daemon=True
-            )
-            processThread.start()
+            if app_state.runtime_ready:
+                self.start_websocket()
 
-            atexit.register(web_mod.stop_server, self.websocket_loop)
+    def start_websocket(self):
+        if self.args.webinterface == "false":
+            return
+        process_thread = threading.Thread(
+            target=web_mod.start_server, args=(self.websocket_loop,), daemon=True,
+        )
+        process_thread.start()
+        atexit.register(web_mod.stop_server, self.websocket_loop)

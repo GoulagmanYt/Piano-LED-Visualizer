@@ -12,7 +12,11 @@ from lib.functions import *
 from lib.rpi_drivers import GPIO
 import lib.colormaps as cmap
 from lib.log_setup import logger
+from lib.song_file_security import SongFileError, resolve_song_path
+from lib.song_rename import capture_song_binding, catalog_lock
+from lib.activation_guard import MutationBlockedError
 from lib.led_animations import get_registry
+from lib import sequence_store
 
 
 # ============================================================================
@@ -397,35 +401,25 @@ class MenuLCD:
             velocity_colormap_mc.appendChild(element)
 
     def update_sequence_list(self):
+        try:
+            names = sequence_store.read().names()
+        except sequence_store.SequenceFileError:
+            names = []
+            loaded = False
+        else:
+            loaded = True
+
         seq_mc = self.DOMTree.createElement("LED_Strip_Settings")
         seq_mc.appendChild(self.DOMTree.createTextNode(""))
         seq_mc.setAttribute("text", "Sequences")
-        mc = self.DOMTree.getElementsByTagName("Sequences")[0]
-        mc.parentNode.parentNode.replaceChild(seq_mc, mc.parentNode)
-        ret = True
-        try:
-            sequences_tree = minidom.parse("config/sequences.xml")
-            i = 0
-            while True:
-                try:
-                    i += 1
-                    sequence_name = \
-                        sequences_tree.getElementsByTagName("sequence_" + str(i))[0].getElementsByTagName(
-                            "sequence_name")[
-                            0].firstChild.nodeValue
-                    element = self.DOMTree.createElement("Sequences")
-                    element.appendChild(self.DOMTree.createTextNode(""))
-                    element.setAttribute("text", str(sequence_name))
-                    seq_mc.appendChild(element)
-                except:
-                    break
-        except:
-            ret = False
-        element = self.DOMTree.createElement("Sequences")
-        element.appendChild(self.DOMTree.createTextNode(""))
-        element.setAttribute("text", "Update")
-        seq_mc.appendChild(element)
-        return ret
+        current = self.DOMTree.getElementsByTagName("Sequences")[0].parentNode
+        current.parentNode.replaceChild(seq_mc, current)
+        for name in [*names, "Update"]:
+            element = self.DOMTree.createElement("Sequences")
+            element.appendChild(self.DOMTree.createTextNode(""))
+            element.setAttribute("text", name)
+            seq_mc.appendChild(element)
+        return loaded
 
     def update_ports(self):
         input_ports = ["Auto"] + list(dict.fromkeys(mido.get_input_names()))
@@ -1476,7 +1470,7 @@ class MenuLCD:
         self.is_idle_animation_running = False
         position = self.current_choice.replace(" ", "_")
 
-        if not self.DOMTree.getElementsByTagName(position):
+        if self.current_location == "Sequences" or not self.DOMTree.getElementsByTagName(position):
             self.change_settings(self.current_choice, self.current_location)
         else:
             self.current_location = self.current_choice
@@ -1638,16 +1632,26 @@ class MenuLCD:
 
         # Play MIDI
         if location == "Choose_song":
+            try:
+                with catalog_lock:
+                    source = resolve_song_path(choice, must_exist=True, allowed_extensions={"mid"})
+                    binding = capture_song_binding(source)
+            except SongFileError as error:
+                self.render_message("Cannot play song", str(error), 2000)
+                return
             self.saving.t = threading.Thread(target=play_midi, args=(choice, self.midiports, self.saving, self,
-                                                                     self.ledsettings, self.ledstrip))
+                                                                     self.ledsettings, self.ledstrip, binding))
             self.saving.t.start()
         if location == "Play_MIDI":
             if choice == "Save MIDI":
                 now = datetime.datetime.now()
                 current_date = now.strftime("%Y-%m-%d_%H-%M-%S")
-                self.render_message("Recording stopped", "Saved as " + current_date, 2000)
-                self.saving.save(current_date)
-                self.update_songs()
+                try:
+                    self.saving.save(current_date)
+                except (SongFileError, MutationBlockedError, OSError) as error:
+                    self.render_message("Recording not saved", str(error), 2000)
+                else:
+                    self.update_songs()
             if choice == "Start recording":
                 self.render_message("Recording started", "", 2000)
                 self.saving.start_recording()
@@ -1666,7 +1670,14 @@ class MenuLCD:
 
         # Learn MIDI
         if location == "Load_song":
-            self.learning.t = threading.Thread(target=self.learning.load_midi, args=(choice,))
+            try:
+                with catalog_lock:
+                    source = resolve_song_path(choice, must_exist=True, allowed_extensions={"mid"})
+                    binding = capture_song_binding(source)
+            except SongFileError as error:
+                self.render_message("Cannot load song", str(error), 2000)
+                return
+            self.learning.t = threading.Thread(target=self.learning.load_midi, args=(choice, binding))
             self.learning.t.start()
             self.go_back()
         if location == "Learn_MIDI":
@@ -1965,7 +1976,8 @@ class MenuLCD:
             self.usersettings.change_setting_value("scale_key", self.ledsettings.scale_key)
 
         if location == "Sequences":
-            if choice == "Update":
+            update_position = len(self.DOMTree.getElementsByTagName("Sequences")) - 1
+            if self.pointer_position == update_position:
                 refresh_result = self.update_sequence_list()
                 if not refresh_result:
                     self.render_message("Something went wrong", "Make sure your sequence file is correct", 1500)

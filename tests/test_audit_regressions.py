@@ -108,26 +108,23 @@ def test_orphan_client_removed_without_removing_active_session():
         remove.assert_called_once_with(1, timeout=1.5)
 
 
-def test_midi_recording_filename_has_no_colons_and_is_valid():
+def test_midi_recording_filename_has_no_colons_and_is_valid(tmp_path, monkeypatch):
     from lib.song_file_security import validate_song_filename
     from lib.savemidi import SaveMIDI
     import datetime
 
-    # Test format generated in views_api
-    now = datetime.datetime.now()
-    recorded_name = now.strftime("%Y-%m-%d_%H-%M-%S")
-    assert ":" not in recorded_name
-    valid_name = validate_song_filename(f"{recorded_name}_main.mid")
-    assert valid_name == f"{recorded_name}_main.mid"
+    recorded_name = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    assert validate_song_filename(f"{recorded_name}_main.mid") == f"{recorded_name}_main.mid"
 
-    # Test SaveMIDI sanitizes input if colons are somehow passed
+    monkeypatch.chdir(tmp_path)
+    songs = tmp_path / "Songs"
+    songs.mkdir()
     saving = SaveMIDI()
     saving.messages_to_save = {"main": []}
     menu = Mock()
     saving.add_instance(menu)
-    with patch('mido.MidiFile.save') as mock_save:
-        saving.save("2026-09-23 18:56")
-        mock_save.assert_called_once_with("Songs/2026-09-23 18-56_main.mid")
+    saving.save("2026-09-23 18:56")
+    assert [path.name for path in songs.iterdir()] == ["2026-09-23 18-56_main.mid"]
     menu.render_message.assert_called_once_with("File saved", "2026-09-23 18-56.mid", 1500)
 
 
@@ -135,15 +132,16 @@ def test_legacy_colon_song_migration():
     from webinterface.views_api import _migrate_legacy_colon_song_files
     from pathlib import Path
 
-    mock_entry = Mock()
-    mock_entry.name = "2026-09-23 18:56_main.mid"
+    entry = Mock()
+    entry.name = "2026-09-23 18:56_main.mid"
+    entry.suffix = ".mid"
+    entry.stem = "2026-09-23 18:56_main"
     with patch.object(Path, 'is_dir', return_value=True), \
-         patch.object(Path, 'iterdir', return_value=[mock_entry]), \
-         patch.object(Path, 'exists', return_value=False):
+         patch.object(Path, 'iterdir', return_value=[entry]), \
+         patch("webinterface.views_api.rename_song") as rename:
         _migrate_legacy_colon_song_files(base_dir="FakeSongs")
-        mock_entry.rename.assert_called_once()
-        target_path = mock_entry.rename.call_args[0][0]
-        assert "2026-09-23 18-56_main.mid" in str(target_path)
+        rename.assert_called_once_with("2026-09-23 18:56_main.mid", "2026-09-23 18-56_main.mid",
+                                       Path("FakeSongs"), None, grouped=True, legacy=True)
 
 
 def test_usersettings_auto_heals_reliable_midi_port_5004(tmp_path):
