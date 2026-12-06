@@ -57,22 +57,6 @@ def resolve_song_path(filename, base_dir="Songs", must_exist=False, allowed_exte
     return resolved
 
 
-def resolve_song_cache_path(filename, base_dir="Songs", must_exist=False):
-    name = validate_song_filename(filename, allowed_extensions={"mid"})
-    cache_path = (Path(base_dir).resolve() / "cache" / f"{name}.p").resolve()
-    cache_dir = (Path(base_dir).resolve() / "cache").resolve()
-
-    try:
-        cache_path.relative_to(cache_dir)
-    except ValueError as exc:
-        raise SongFileError("cache path escapes Songs cache directory") from exc
-
-    if must_exist and not cache_path.is_file():
-        raise SongFileError(f"{name} cache not found", status_code=404)
-
-    return cache_path
-
-
 def is_bundle_main(filename):
     name = validate_song_filename(filename, allowed_extensions={"mid"})
     return Path(name).stem.endswith("_main")
