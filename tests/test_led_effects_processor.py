@@ -91,8 +91,8 @@ def test_process_fade_effects_reuses_color_object_for_single_led_update(monkeypa
 
     monkeypatch.setattr(effects_module, "Color", color)
     ledstrip = FakeLedStrip([100])
-    ledstrip.keylist_status[0] = 1
-    processor = _processor(ledstrip, FakeSettings(mode="Velocity"))
+    ledstrip.keylist_sustained[0] = 1
+    processor = _processor(ledstrip, FakeSettings(mode="Velocity"), last_sustain=127)
 
     assert processor.process_fade_effects(0) is True
 

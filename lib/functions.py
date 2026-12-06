@@ -338,19 +338,21 @@ def manage_idle_animation(ledstrip, ledsettings, menu, midiports, state_manager=
     time.sleep(1)
 
 
-def screensaver(menu, midiports, saving, ledstrip, ledsettings, state_manager=None):
+def screensaver(menu, midiports, saving, ledstrip, ledsettings, state_manager=None, *, restore_menu_on_exit=True):
     last_cpu_average = 0
 
     KEY2 = 20
     GPIO.setup(KEY2, GPIO.IN, GPIO.PUD_UP)
 
-    # Use state manager to determine initial delay
     if state_manager and state_manager.is_idle():
-        delay = 1.0  # 1Hz in IDLE state
+        delay, history_window = 1.0, 3
+    elif (state_manager is None and not menu.screensaver_is_running
+          and time.perf_counter() - saving.start_time > 3600):
+        delay, history_window = 0.9, 5
     else:
-        delay = 0.2  # 5Hz in NORMAL state for smooth animations
-    
-    interval = 3 / float(delay)
+        delay, history_window = 0.2, 3
+
+    interval = history_window / delay
     i = 0
     cpu_history = [None] * int(interval)
     cpu_chart = [0] * 28
@@ -365,7 +367,11 @@ def screensaver(menu, midiports, saving, ledstrip, ledsettings, state_manager=No
     if menu.screensaver_settings["local_ip"] == "1":
         local_ip = get_ip_address()
 
-    while True:
+    with menu._lcd_lock:
+        if not restore_menu_on_exit and state_manager.is_active_use():
+            return
+        menu.screensaver_is_running = True
+    while menu.screensaver_is_running:
         shutdown_event = getattr(menu, 'shutdown_event', None)
         if shutdown_event is not None and shutdown_event.is_set():
             return
@@ -389,19 +395,13 @@ def screensaver(menu, midiports, saving, ledstrip, ledsettings, state_manager=No
                 cpu_history = [None] * int(interval)
                 cpu_average = 0
                 i = 0
-        elif (time.perf_counter() - saving.start_time) > 3600 and delay < 0.5 and menu.screensaver_is_running is False:
-            # Fallback: old behavior if no state manager
-            delay = 0.9
-            interval = 5 / float(delay)
-            cpu_history = [None] * int(interval)
-            cpu_average = 0
-            i = 0
-
-        if int(menu.screen_off_delay) > 0 and ((time.perf_counter() - saving.start_time) > (int(menu.screen_off_delay) * 60)):
-            menu.screen_status = 0
-            GPIO.output(24, 0)
-
-        menu.screensaver_is_running = True
+        with menu._lcd_lock:
+            if not menu.screensaver_is_running:
+                return
+            off_after = int(menu.screen_off_delay) * 60
+            if off_after > 0 and time.perf_counter() - saving.start_time > off_after:
+                menu.screen_status = 0
+                GPIO.output(24, 0)
 
         hour = datetime.datetime.now().strftime("%H:%M:%S")
         date = datetime.datetime.now().strftime("%d-%m-%Y")
@@ -458,43 +458,34 @@ def screensaver(menu, midiports, saving, ledstrip, ledsettings, state_manager=No
         else:
             card_space = 0
 
-        menu.render_screensaver(hour, date, cpu_usage, round(cpu_average, 1), ram_usage, temp, cpu_chart, upload,
-                                download, card_space, local_ip)
+        with menu._lcd_lock:
+            if not menu.screensaver_is_running:
+                return
+            menu.render_screensaver(hour, date, cpu_usage, round(cpu_average, 1), ram_usage, temp, cpu_chart, upload,
+                                    download, card_space, local_ip)
         if shutdown_event is not None:
             if shutdown_event.wait(delay):
                 return
         else:
             time.sleep(delay)
         i += 1
-        try:
-            # Exit screensaver if MIDI activity or state changed to active use
-            if len(midiports.midi_queue) != 0 or (state_manager and state_manager.is_active_use()):
-                menu.screensaver_is_running = False
+        midi_active = bool(getattr(midiports, "midi_queue", None))
+        if midi_active or (state_manager and state_manager.is_active_use()) or GPIO.input(KEY2) == 0:
+            with menu._lcd_lock:
+                if not menu.screensaver_is_running:
+                    return
                 saving.start_time = time.perf_counter()
-                was_off = (getattr(menu, 'screen_status', 1) == 0)
-                if hasattr(menu, "wake_screen"):
-                    menu.wake_screen(reinit_registers=was_off)
-                else:
-                    menu.screen_status = 1
-                    GPIO.output(24, 1)
-                # Port healing is owned by the MIDI monitor thread. Doing it
-                # here during USB piano wake races LCD refresh and MIDI flood.
+                if getattr(menu, "screen_on", 1):
+                    was_off = getattr(menu, "screen_status", 1) == 0
+                    if hasattr(menu, "wake_screen"):
+                        menu.wake_screen(reinit_registers=was_off)
+                    else:
+                        menu.screen_status = 1
+                        GPIO.output(24, 1)
                 midiports.last_activity = time.time()
-                menu.show()
-                break
-        except:
-            pass
-        if GPIO.input(KEY2) == 0:
-            menu.screensaver_is_running = False
-            saving.start_time = time.perf_counter()
-            was_off = (getattr(menu, 'screen_status', 1) == 0)
-            if hasattr(menu, "wake_screen"):
-                menu.wake_screen(reinit_registers=was_off)
-            else:
-                menu.screen_status = 1
-                GPIO.output(24, 1)
-            midiports.last_activity = time.time()
-            menu.show()
+                menu.screensaver_is_running = False
+                if restore_menu_on_exit:
+                    menu.show()
             break
 
 
@@ -632,6 +623,7 @@ def clear_ledstrip_state(ledstrip, *, show=True):
     ledstrip.keylist_sustained = ActiveIndexList(0 for _ in range(ledstrip.led_number))
     ledstrip.keylist_external_software = ActiveIndexList(0 for _ in range(ledstrip.led_number))
     ledstrip.keylist_guide = ActiveIndexList(0 for _ in range(ledstrip.led_number))
+    ledstrip.guide_colors = {}
     ledstrip._pulse_leds = set()
     ledstrip.active_pulses = []
     ledstrip.keylist_color = [(0, 0, 0)] * ledstrip.led_number

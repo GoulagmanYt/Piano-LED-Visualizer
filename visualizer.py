@@ -121,7 +121,6 @@ class VisualizerApp:
         self.display_cycle = 0
         self.screen_hold_time = 16
         self.ledshow_timestamp = time.time()
-        self._last_menu_tick = 0.0
         self.display_refresh_policy = DisplayRefreshPolicy()
         self._last_lcd_keepalive = time.time()
         self._screensaver_was_running = False
@@ -378,13 +377,14 @@ class VisualizerApp:
             if (has_pending() if callable(has_pending) else bool(getattr(midiports, 'midipending', None))):
                 continue
 
+            effects_running = fade_processed or self.led_effects_processor.needs_effect_tick
             if dma_wait_remaining > 0.0:
                 activity.wait(dma_wait_remaining)
-            elif fade_processed and not midi_processed and ledsettings.mode == 'Fading':
+            elif effects_running and not midi_processed and ledsettings.mode == 'Fading':
                 # Bound pure fade work to 125 Hz. MIDI arrival still wakes this
                 # wait immediately; effect decay uses actual elapsed time.
                 activity.wait(max(sleep_interval, fade_interval - (time.perf_counter() - loop_start)))
-            elif fade_processed or midi_processed:
+            elif effects_running or midi_processed:
                 activity.wait(sleep_interval)
             else:
                 # Quiescent idle wait: unblocks immediately (<50us) via activity.set() on MIDI
@@ -411,36 +411,32 @@ class VisualizerApp:
         self.last_frame_time = now
 
     def check_screensaver(self, midiports, menu, current_time=None):
-        ci = self.ci
-
         was_running = getattr(self, "_screensaver_was_running", False)
-        is_running = getattr(menu, "screensaver_is_running", False)
+        is_running = menu.screensaver_is_running
 
-        # Stop screensaver during active use
         if self.state_manager.is_active_use() and is_running:
-            menu.screensaver_is_running = False
-            is_running = False
-            was_off = (getattr(menu, "screen_status", 1) == 0)
-            if hasattr(menu, "wake_screen"):
-                menu.wake_screen(reinit_registers=was_off)
-            self.display_refresh_policy.reset_static_menu()
-            menu.show()
+            with menu._lcd_lock:
+                if menu.screensaver_is_running:
+                    menu.screensaver_is_running = False
+                    if getattr(menu, "screen_on", 1) and hasattr(menu, "wake_screen"):
+                        menu.wake_screen(reinit_registers=getattr(menu, "screen_status", 1) == 0)
+            self.display_refresh_policy.reset_static_menu(immediate=True)
             self._screensaver_was_running = False
             return
 
-        # If screensaver stopped from within its thread (e.g. KEY2 or MIDI queue)
         if was_running and not is_running:
-            self.display_refresh_policy.reset_static_menu()
-
+            self.display_refresh_policy.reset_static_menu(immediate=True)
         self._screensaver_was_running = is_running
 
-        # Check if screensaver should start using state manager
         if self.state_manager.should_run_screensaver(menu):
             if self._screensaver_thread is None or not self._screensaver_thread.is_alive():
+                ci = self.ci
                 self._screensaver_thread = threading.Thread(
                     target=screensaver,
                     args=(menu, midiports, ci.saving, ci.ledstrip, ci.ledsettings, self.state_manager),
+                    kwargs={"restore_menu_on_exit": False},
                     name="screensaver", daemon=True)
+                self._screensaver_was_running = True
                 self._screensaver_thread.start()
 
     def check_activity_backlight(self, ledstrip, ledsettings, midiports, current_time):
@@ -459,10 +455,11 @@ class VisualizerApp:
                 keylist_status = getattr(ledstrip, "keylist_status", None)
                 keylist_color = getattr(ledstrip, "keylist_color", None)
                 keylist = getattr(ledstrip, "keylist", None)
+                guides = getattr(ledstrip, "keylist_guide", None)
                 if isinstance(keylist_status, list) and isinstance(keylist_color, list):
                     restored_any = False
                     for idx, is_active in enumerate(keylist_status):
-                        if is_active and idx < len(keylist_color):
+                        if is_active and idx < len(keylist_color) and (guides is None or not guides[idx]):
                             r, g, b = keylist_color[idx]
                             scale = 1.0
                             if isinstance(keylist, list) and idx < len(keylist) and 0 < keylist[idx] < 1000:
@@ -478,32 +475,21 @@ class VisualizerApp:
     def update_display(self, elapsed_time, menu):
         if menu.screensaver_is_running:
             return
-        now = time.monotonic()
-        tick_interval = 0.2  # ~5 fps animation 
-        #(still really drop led fps but go back to normal 
-        # when selecting a non-animated line)
 
-        # Cache getattr results to avoid repeated lookups
-        scroll_needed = getattr(menu, "scroll_needed", False)
-        screen_on = getattr(menu, "screen_on", 1)
-        
-        # Tick only if menu.scroll_needed is True
-        if scroll_needed and screen_on == 1:
-            if now - self._last_menu_tick >= tick_interval:
-                try:
-                    menu.update()  # advance cut_count/scroll_hold
-                except Exception as e:
-                    logger.debug(f"menu.update() tick skipped: {e}")
-                self._last_menu_tick = now
-
-        # State-based refresh logic
-        should_refresh = self.state_manager.should_refresh_screen()
-        if self.display_refresh_policy.should_show_static_menu(
+        action = self.display_refresh_policy.render_action(
+            now=time.monotonic(),
+            screen_on=getattr(menu, "screen_on", 1) and getattr(menu, "screen_status", 1),
+            scroll_needed=getattr(menu, "scroll_needed", False),
             elapsed_time=elapsed_time,
             hold_time=self.screen_hold_time,
-            scroll_needed=scroll_needed,
-            should_refresh=should_refresh,
-        ):
+            should_refresh=self.state_manager.should_refresh_screen(),
+        )
+        if action == "scroll":
+            try:
+                menu.update()
+            except Exception as error:
+                logger.debug(f"menu.update() tick skipped: {error}")
+        elif action == "show":
             menu.show()
 
     def check_color_mode(self, ledsettings):

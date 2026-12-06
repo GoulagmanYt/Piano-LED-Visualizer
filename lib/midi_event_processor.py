@@ -35,6 +35,7 @@ class MIDIEventProcessor:
         self.color_mode = color_mode
         self.state_manager = state_manager
         self.last_sustain = 0  # Track sustain pedal state
+        self.ledstrip.guide_colors = {}
         self._state_manager_accepts_midi_activity_time = None
         # Time tracking for sequence advancement to prevent rapid triggering
         self.last_sequence_advance = 0
@@ -208,11 +209,6 @@ class MIDIEventProcessor:
                         else get_note_position(msg.note, self.ledstrip, self.ledsettings))
             if not 0 <= position < self.ledstrip.led_number:
                 continue
-            guides = getattr(self.ledstrip, "keylist_guide", None)
-            if guides is not None and guides[position]:
-                # Guide state belongs to the computer stream; a piano release
-                # must not extinguish a partially completed chord.
-                continue
             if kind == "note_off" or msg.velocity == 0:
                 self.handle_note_off(msg, timestamp, position, record=False)
             else:
@@ -220,21 +216,43 @@ class MIDIEventProcessor:
         return True
 
     def clear_guide_lights(self):
-        """Clear only explicitly marked guides, preserving unrelated live notes."""
+        """Release computer-owned guides while keeping live key state."""
         guides = getattr(self.ledstrip, "keylist_guide", None)
-        if not guides or not any(guides):
+        if guides is None:
             return False
-        idle_color, use_backlight = self._resolve_idle_color()
-        for position, active in enumerate(guides):
-            if not active:
-                continue
-            guides[position] = 0
-            self.ledstrip.keylist[position] = 0
-            self.ledstrip.keylist_status[position] = 0
-            self.ledstrip.keylist_sustained[position] = 0
-            self.ledstrip.keylist_external_software[position] = 0
+        indices = getattr(guides, "active_indices", None)
+        positions = tuple(indices) if indices is not None else tuple(
+            position for position, active in enumerate(guides) if active)
+        for position in positions:
+            self._release_guide(position)
+        self.ledstrip.guide_colors.clear()
+        return bool(positions)
+
+    def _release_guide(self, position, *, fade=False):
+        ledstrip = self.ledstrip
+        guides = getattr(ledstrip, "keylist_guide", None)
+        if guides is None or not guides[position]:
+            return
+        guides[position] = 0
+        guide_color = self.ledstrip.guide_colors.pop(position, None)
+        mode = self.ledsettings.mode
+        strength = ledstrip.keylist[position]
+        if fade and mode == "Fading" and not strength and guide_color is not None:
+            # Fading mode has always faded a released guide from full intensity.
+            ledstrip.keylist_color[position] = guide_color
+            ledstrip.keylist[position] = strength = 1000
+        if strength > 0:
+            level = 1.0
+            if mode == "Velocity":
+                level = min(1.0, strength / 999.0)
+            elif mode in ("Fading", "Pedal"):
+                level = min(1.0, strength * 0.001)
+            color = Color(*(int(component * level) for component in ledstrip.keylist_color[position]))
+            ledstrip.strip.setPixelColor(position, color)
+            ledstrip.set_adjacent_colors(position, color, False, level)
+        else:
+            idle_color, use_backlight = self._resolve_idle_color()
             self._apply_idle_color(position, idle_color, use_backlight)
-        return True
 
     def process_guide_events(self):
         """Render source-tagged computer guides without forwarding or recording.
@@ -272,7 +290,7 @@ class MIDIEventProcessor:
                 # same LED (for example after switching source).
                 guides = getattr(ledstrip, "keylist_guide", None)
                 if guides is not None and guides[position]:
-                    self.handle_note_off(msg, timestamp, position)
+                    self.handle_note_off(msg, timestamp, position, is_guide=True)
             elif self.ledsettings.mode != "Disabled":
                 self.handle_note_on(msg, timestamp, position, is_guide=True)
         return True
@@ -335,185 +353,105 @@ class MIDIEventProcessor:
             return is_right_hand(channel)
         return channel in (12, "12")
     
-    def handle_note_off(self, msg, msg_timestamp, note_position, record=True):
-        """
-        Handle note-off MIDI events.
-        
-        Turns off the corresponding LED or applies fading effects based on the current mode.
-        
-        Args:
-            msg: The MIDI message object
-            msg_timestamp: Timestamp when the message was received
-            note_position: Position on the LED strip corresponding to the note
-        """
-        # Clear external software tracking flag if external software turns off the LED
-        # Allow local piano input to also turn off LEDs even if they were lit by external software
-        # This is essential for learning mode where Synthesia lights the LED (channels 11/12)
-        # but the user's piano (channel 0) should be able to turn it off
+    def handle_note_off(self, msg, msg_timestamp, note_position, record=True, *, is_guide=False):
+        """Release the live key or a source-tagged computer guide."""
+        if is_guide:
+            self._release_guide(note_position, fade=True)
+            return
+
+        ledstrip = self.ledstrip
         channel = getattr(msg, "channel", None)
-        if self.ledstrip.keylist_external_software[note_position] == 1:
-            if self._is_external_software_channel(msg) or channel in (0, "0"):
-                # External software is turning off the LED - clear tracking
-                self.ledstrip.keylist_external_software[note_position] = 0
-        
-        velocity = 0
-        self.ledstrip.keylist_status[note_position] = 0
+        if ledstrip.keylist_external_software[note_position] and (
+                self._is_external_software_channel(msg) or channel in (0, "0")):
+            ledstrip.keylist_external_software[note_position] = 0
+        ledstrip.keylist_status[note_position] = 0
 
-        guides = getattr(self.ledstrip, "keylist_guide", None)
-        was_guide = guides is not None and bool(guides[note_position])
-        if was_guide:
-            guides[note_position] = 0
-            self.ledstrip.keylist_external_software[note_position] = 0
-            self.ledstrip.keylist_sustained[note_position] = 0
-            if self.ledsettings.mode != "Fading":
-                self.ledstrip.keylist[note_position] = 0
-                idle_color, use_backlight = self._resolve_idle_color()
-                self._apply_idle_color(note_position, idle_color, use_backlight)
-                return
+        mode = self.ledsettings.mode
+        if mode in ("Velocity", "Pedal") and self.last_sustain >= 10:
+            ledstrip.keylist_sustained[note_position] = 1
+        elif mode == "Fading":
+            ledstrip.keylist[note_position] = 1000
+        elif mode in ("Normal", "Velocity"):
+            ledstrip.keylist[note_position] = 0
+        elif mode == "Pulse":
+            release_time = time.perf_counter()
+            for pulse in ledstrip.active_pulses:
+                if pulse["position"] == note_position and pulse.get("state") != "release":
+                    pulse["state"] = "release"
+                    pulse["release_time"] = release_time
+        elif mode == "Pedal":
+            ledstrip.keylist[note_position] *= (100 - self.ledsettings.fadepedal_notedrop) / 100
 
-        # Check if sustain pedal is active for Velocity and Pedal modes
-        pedal_deadzone = 10  # Standard MIDI deadzone for sustain pedal
-        sustain_active = (self.ledsettings.mode in ["Velocity", "Pedal"] and 
-                         self.last_sustain >= pedal_deadzone)
-
-        if sustain_active:
-            # Mark note as sustained instead of turning off
-            self.ledstrip.keylist_sustained[note_position] = 1
-        else:
-            # Apply different effects based on the current LED mode
-            if self.ledsettings.mode == "Fading":
-                # Set to fading state (1000+ indicates fading)
-                self.ledstrip.keylist[note_position] = 1000
-            elif self.ledsettings.mode == "Normal":
-                # Standard mode - full brightness while key is pressed
-                self.ledstrip.keylist[note_position] = 0
-            elif self.ledsettings.mode == "Pulse":
-                # Find the active pulse for this note and trigger release
-                for pulse in self.ledstrip.active_pulses:
-                    if pulse["position"] == note_position and pulse.get("state") != "release":
-                        pulse["state"] = "release"
-                        pulse["release_time"] = time.perf_counter()
-                        # Keep the pulse active in the list so led_effects_processor handles the animation
-                        # We don't set keylist to 0 because the pulse effect handles the LED status
-            elif self.ledsettings.mode == "Pedal":
-                # Gradually reduce brightness based on pedal settings
-                self.ledstrip.keylist[note_position] *= (100 - self.ledsettings.fadepedal_notedrop) / 100
-
-        # If LED is completely off, set appropriate color
-        if self.ledstrip.keylist[note_position] <= 0:
+        if ledstrip.keylist[note_position] <= 0:
             idle_color, use_backlight = self._resolve_idle_color()
             self._apply_idle_color(note_position, idle_color, use_backlight)
 
-        # Record the note-off event if recording is active
-        if record and self.saving.is_recording and not was_guide:
-            self.saving.add_track("note_off", msg.note, velocity, msg_timestamp)
+        if record and self.saving.is_recording:
+            self.saving.add_track("note_off", msg.note, 0, msg_timestamp)
 
     def handle_note_on(self, msg, msg_timestamp, note_position, is_guide=False, record=True):
-        """
-        Handle note-on MIDI events.
-        
-        Illuminates the corresponding LED with appropriate color based on current settings,
-        velocity sensitivity, and various modes.
-        
-        Args:
-            msg: The MIDI message object
-            msg_timestamp: Timestamp when the message was received
-            note_position: Position on the LED strip corresponding to the note
-        """
-        velocity = msg.velocity
-        guides = getattr(self.ledstrip, "keylist_guide", None)
-        if guides is not None:
-            guides[note_position] = int(is_guide)
+        """Render a guide independently of the live key occupying its pixel."""
+        ledstrip = self.ledstrip
+        guides = getattr(ledstrip, "keylist_guide", None)
         mode = self.ledsettings.mode
-        if is_guide and mode != "Fading":
-            mode = "Normal"
-
-        # Get color from color mode handler
-        color = self.color_mode.NoteOn(msg, msg_timestamp, None, note_position)
-        if color is not None:
-            red, green, blue = color
-        else:
-            red, green, blue = (0, 0, 0)
-
-        # Keep the assigned hand color in the state used by effects as well as
-        # the immediate LED write, so Rainbow cannot replace it next frame.
-        channel = getattr(msg, "channel", None)
+        velocity = msg.velocity
+        red, green, blue = self.color_mode.NoteOn(msg, msg_timestamp, None, note_position) or (0, 0, 0)
         is_external = self._is_external_software_channel(msg, is_guide=is_guide)
-        use_hand_color = is_external and self.ledsettings.skipped_notes != "Finger-based"
+        skipped_notes = self.ledsettings.skipped_notes
+        use_hand_color = is_external and skipped_notes != "Finger-based"
         if use_hand_color:
             right_hand = self._is_right_hand_channel(msg, is_guide=is_guide)
             hand_color = self.learning.hand_colorR if right_hand else self.learning.hand_colorL
             red, green, blue = map(int, self.learning.hand_colorList[hand_color])
 
-        # Store the note color
-        self.ledstrip.keylist_color[note_position] = (red, green, blue)
+        if is_guide:
+            if guides is not None:
+                guides[note_position] = 1
+                self.ledstrip.guide_colors[note_position] = (red, green, blue)
+            guide_color = Color(red, green, blue)
+            ledstrip.strip.setPixelColor(note_position, guide_color)
+            ledstrip.set_adjacent_colors(note_position, guide_color, False)
+            return
 
-        # Set this key as active and clear sustained status
-        self.ledstrip.keylist_status[note_position] = 1
-        self.ledstrip.keylist_sustained[note_position] = 0
-        
-        # Calculate brightness based on velocity if in velocity mode
-        if mode == "Velocity":
-            brightness = velocity / 127.0  # Linear mapping: 0-127 velocity -> 0-1 brightness
-        else:
-            brightness = 1
+        ledstrip.keylist_color[note_position] = (red, green, blue)
+        ledstrip.keylist_status[note_position] = 1
+        ledstrip.keylist_sustained[note_position] = 0
+        ledstrip.keylist_external_software[note_position] = int(is_external)
 
-        # Apply different effects based on the current LED mode
+        brightness = 1.0
         if mode == "Fading":
-            # 1001 indicates the key is active and will start fading when released
-            self.ledstrip.keylist[note_position] = 1001
+            ledstrip.keylist[note_position] = 1001
         elif mode == "Velocity":
-            # Brightness varies with velocity (999 * brightness for linear scaling)
-            self.ledstrip.keylist[note_position] = 999 * brightness
+            brightness = velocity / 127.0
+            ledstrip.keylist[note_position] = 999 * brightness
         elif mode == "Normal":
-            # Standard mode - full brightness while key is pressed
-            self.ledstrip.keylist[note_position] = 1000
+            ledstrip.keylist[note_position] = 1000
         elif mode == "Pedal":
-            # For pedal mode, start at 999 (will be affected by pedal status)
-            self.ledstrip.keylist[note_position] = 999
+            ledstrip.keylist[note_position] = 999
         elif mode == "Pulse":
-            # Create a new pulse effect
-            self.ledstrip.active_pulses.append({
+            ledstrip.active_pulses.append({
                 "position": note_position,
                 "color": (red, green, blue),
                 "start_time": time.perf_counter(),
                 "velocity": velocity / 127.0,
                 "state": "attack",
-                "release_time": None
+                "release_time": None,
             })
-            self.ledstrip.keylist[note_position] = 0  # Pulse handles lighting
+            ledstrip.keylist[note_position] = 0
 
-        # Handle special channels for hand coloring (channels 11 and 12)
-        if is_external:
-            # Mark this LED as externally controlled by external software
-            self.ledstrip.keylist_external_software[note_position] = 1
-            if use_hand_color:
-                s_color = Color(red, green, blue)
-                self.ledstrip.strip.setPixelColor(note_position, s_color)
-                self.ledstrip.set_adjacent_colors(note_position, s_color, False)
-        else:
-            # Normal channel is taking control - clear external software flag
-            if self.ledstrip.keylist_external_software[note_position] == 1:
-                self.ledstrip.keylist_external_software[note_position] = 0
-            
-            if self.ledsettings.skipped_notes != "Normal":
-                # Apply standard note color with velocity-based brightness
-                s_color = Color(int(int(red) * brightness), int(int(green) * brightness),
-                                int(int(blue) * brightness))
-                self.ledstrip.strip.setPixelColor(note_position, s_color)
-                self.ledstrip.set_adjacent_colors(note_position, s_color, False)
+        draw_color = (use_hand_color or mode == "Velocity" or self.ledsettings.color_mode == "Rainbow"
+                      or (not is_external and skipped_notes != "Normal"))
+        if draw_color and (guides is None or not guides[note_position]):
+            color = Color(int(red * brightness), int(green * brightness), int(blue * brightness))
+            ledstrip.strip.setPixelColor(note_position, color)
+            if mode == "Velocity":
+                ledstrip.set_adjacent_colors(note_position, color, False, brightness)
+            else:
+                ledstrip.set_adjacent_colors(note_position, color, False)
 
-        if is_guide:
-            # Guides are binary LEDs even in Velocity, Pedal or Pulse mode.
-            guide_color = Color(red, green, blue)
-            self.ledstrip.strip.setPixelColor(note_position, guide_color)
-            self.ledstrip.set_adjacent_colors(note_position, guide_color, False)
-
-        # Record the note-on event if recording is active
-        if record and self.saving.is_recording and not is_guide:
+        if record and self.saving.is_recording:
             if self.ledsettings.color_mode == "Multicolor":
                 import webcolors as wc
-                # Include color information in multicolor mode
                 self.saving.add_track("note_on", msg.note, velocity, msg_timestamp,
                                       wc.rgb_to_hex((red, green, blue)))
             else:
@@ -596,5 +534,7 @@ class MIDIEventProcessor:
 
     def _apply_idle_color(self, note_position, color_value, is_backlight):
         """Apply either the backlight color or switch LEDs off for a key."""
-        self.ledstrip.strip.setPixelColor(note_position, color_value)
-        self.ledstrip.set_adjacent_colors(note_position, color_value, True if is_backlight else False)
+        guides = getattr(self.ledstrip, "keylist_guide", None)
+        if guides is None or not guides[note_position]:
+            self.ledstrip.strip.setPixelColor(note_position, color_value)
+            self.ledstrip.set_adjacent_colors(note_position, color_value, is_backlight)

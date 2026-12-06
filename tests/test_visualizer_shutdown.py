@@ -69,12 +69,13 @@ def test_shutdown_reports_release_only_after_all_cleanups_succeed(shutdown_app):
     logger.warning.assert_not_called()
 
 
-@pytest.mark.parametrize('midi,fade,pending,expected_wait', [
-    (0, True, False, .008), (1, True, False, .002),
-    (0, False, False, .025), (0, True, True, None),
+@pytest.mark.parametrize('midi,fade,pending,tick,mode,expected_wait', [
+    (0, True, False, False, 'Fading', .008), (1, True, False, False, 'Fading', .002),
+    (0, False, False, False, 'Normal', .025), (0, True, True, False, 'Fading', None),
+    (0, False, False, True, 'Normal', .002), (0, False, False, True, 'Fading', .008),
 ])
-def test_run_paces_pure_fades_but_drains_midi_without_delay(
-        shutdown_app, monkeypatch, midi, fade, pending, expected_wait):
+def test_run_paces_effect_ticks_but_drains_midi_without_delay(
+        shutdown_app, monkeypatch, midi, fade, pending, tick, mode, expected_wait):
     import gc
 
     app, _, _ = shutdown_app
@@ -88,7 +89,7 @@ def test_run_paces_pure_fades_but_drains_midi_without_delay(
     app._led_frame_dirty = False
     app.ci.platform = Mock()
     app.ci.hotspot = Mock()
-    app.ci.ledsettings = SimpleNamespace(mode='Fading')
+    app.ci.ledsettings = SimpleNamespace(mode=mode)
     app.ci.learning.is_started_midi = False
     app.ci.saving = SimpleNamespace(is_playing_midi=False)
     app.ci.midiports = Mock()
@@ -105,7 +106,7 @@ def test_run_paces_pure_fades_but_drains_midi_without_delay(
         return pending
 
     app.midi_event_processor.has_pending_events.side_effect = has_pending
-    app.led_effects_processor = Mock()
+    app.led_effects_processor = Mock(needs_effect_tick=tick)
     app.led_effects_processor.process_fade_effects.return_value = fade
     app.ci.ledstrip.strip.check_health = Mock()
     app.ci.ledstrip.strip.show = Mock()

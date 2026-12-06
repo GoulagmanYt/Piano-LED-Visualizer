@@ -81,6 +81,8 @@ class AsyncPixelStrip:
         self._error = None
         self._submitted = 0.0
         self._brightness = backend.getBrightness()
+        self._pending_brightness = self._brightness
+        self._pending_epoch = self._epoch
         self._thread = threading.Thread(target=self._run, name="led-transmit", daemon=True)
         self._thread.start()
 
@@ -163,7 +165,7 @@ class AsyncPixelStrip:
         self._overlays.clear()
         self._animation = self._animation_owner = None
         self._pixels[:] = self._note_pixels
-        if show:
+        if show or not self._output_enabled:
             self._submit()
 
     def set_output_enabled(self, enabled):
@@ -188,6 +190,8 @@ class AsyncPixelStrip:
         for index in self._protected:
             self._pixels[index] = self._note_pixels[index]
         self._pending[:] = self._pixels
+        self._pending_brightness = self._brightness
+        self._pending_epoch = self._epoch
         self._submitted = time.perf_counter()
         self._dirty = True
         self._condition.notify()
@@ -220,7 +224,15 @@ class AsyncPixelStrip:
                 self._submit()
 
     def setBrightness(self, brightness):
-        self._brightness = max(0, min(255, int(brightness)))
+        brightness = max(0, min(255, int(brightness)))
+        with self._condition:
+            if self._closed or brightness == self._brightness:
+                return
+            self._brightness = brightness
+            if self._output_enabled:
+                # Use the committed frame, including any published overlays.
+                # A caller's private pixel updates remain staged until show().
+                self._submit()
 
     def getBrightness(self):
         return self._brightness
@@ -269,10 +281,16 @@ class AsyncPixelStrip:
                         return
                     transmit[:] = self._pending
                     submitted = self._submitted
-                    brightness = self._brightness
+                    brightness = self._pending_brightness
+                    epoch = self._pending_epoch
                     self._dirty = False
                 started = time.perf_counter()
                 with self._hardware_lock:
+                    with self._condition:
+                        if self._closed:
+                            return
+                        if epoch != self._epoch:
+                            continue
                     backend = self.backend
                     backend.setBrightness(brightness)
                     upload_started = time.perf_counter()

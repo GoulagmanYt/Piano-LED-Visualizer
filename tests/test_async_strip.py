@@ -113,6 +113,81 @@ def test_transmission_does_not_block_producer_and_close_latches_black():
     strip.close()
 
 
+def test_static_brightness_is_transmitted_once_without_publishing_staged_pixels():
+    backend = Backend()
+    brightness = []
+    backend.setBrightness = brightness.append
+    backend.release.set()
+    strip = AsyncPixelStrip(backend, wait_for_dma=lambda: None)
+    try:
+        strip.setPixelColor(2, 0x123456)
+        strip.show()
+        assert backend.entered.wait(1)
+        backend.entered.clear()
+        strip.setPixelColor(3, 0xFFFFFF)
+        strip.setBrightness(51)
+        assert backend.entered.wait(1)
+        assert backend.frames[-1] == [0, 0, 0x123456, 0, 0, 0, 0, 0]
+        assert brightness == [128, 51]
+
+        backend.entered.clear()
+        strip.setBrightness(51)
+        assert not backend.entered.wait(0.03)
+        strip.set_output_enabled(False)
+        assert backend.entered.wait(1)
+        assert backend.frames[-1] == [0] * 8
+
+        backend.entered.clear()
+        strip.setBrightness(200)
+        assert not backend.entered.wait(0.03)
+        strip.set_output_enabled(True)
+        strip.show()
+        assert backend.entered.wait(1)
+        assert backend.frames[-1] == [0] * 8
+        assert brightness[-1] == 200
+    finally:
+        strip.close()
+    assert backend.cleaned
+
+
+def test_disable_invalidates_a_dequeued_brightness_frame_before_hardware_starts():
+    class HardwareGate:
+        def __init__(self):
+            self.blocked = threading.Event()
+            self.release = threading.Event()
+            self.enabled = False
+
+        def __enter__(self):
+            if self.enabled and not self.blocked.is_set():
+                self.blocked.set()
+                assert self.release.wait(1)
+
+        def __exit__(self, *_):
+            pass
+
+    backend = Backend()
+    backend.release.set()
+    strip = AsyncPixelStrip(backend, wait_for_dma=lambda: None)
+    gate = HardwareGate()
+    strip._hardware_lock = gate
+    try:
+        strip.setPixelColor(2, 0x123456)
+        strip.show()
+        assert backend.entered.wait(1)
+        backend.entered.clear()
+        gate.enabled = True
+        strip.setBrightness(100)
+        assert gate.blocked.wait(1)
+        strip.set_output_enabled(False)
+        strip.blackout(show=False)  # The mode setter clears software owners next.
+        gate.release.set()
+        assert backend.entered.wait(1)
+        assert backend.frames[1:] == [[0] * 8]
+    finally:
+        gate.release.set()
+        strip.close()
+
+
 def test_worker_failure_reaches_supervisor():
     backend = Backend()
     backend.fail = True

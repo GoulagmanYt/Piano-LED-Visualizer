@@ -245,14 +245,22 @@ class LedStrip:
         self.usersettings.change_setting_value("reverse", self.reverse)
 
     def set_adjacent_colors(self, note, color, led_turn_off, fading=1):
-        if self.ledsettings.adjacent_mode == "RGB" and color != 0 and led_turn_off is not True:
+        mode = self.ledsettings.adjacent_mode
+        if mode == "Off" or not 1 < note < self.led_number - 2:
+            return False
+        if mode == "RGB" and color != 0 and not led_turn_off:
             color = Color(int(self.ledsettings.adjacent_red * fading), int(self.ledsettings.adjacent_green * fading),
                           int(self.ledsettings.adjacent_blue * fading))
-        if self.ledsettings.adjacent_mode != "Off":
 
-            if 1 < note < (self.led_number - 2):
-                if self.keylist_status[int(note) + 2] == 0:
-                    self.strip.setPixelColor(int(note) + 1, color)
-
-                if self.keylist_status[int(note) - 2] == 0:
-                    self.strip.setPixelColor(int(note) - 1, color)
+        guides = getattr(self, "keylist_guide", None)
+        get_pixel = getattr(self.strip, "getPixelColor", None)
+        changed = False
+        for direction in (1, -1):
+            index = note + direction
+            if (self.keylist_status[index] or self.keylist_status[note + 2 * direction]
+                    or (guides is not None and guides[index])):
+                continue
+            if get_pixel is None or get_pixel(index) != color:
+                changed = True
+            self.strip.setPixelColor(index, color)
+        return changed

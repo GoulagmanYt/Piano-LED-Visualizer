@@ -83,7 +83,7 @@ class FakeLedStrip:
         if note_position is not None:
             self.get_note_position = self._get_note_position
 
-    def set_adjacent_colors(self, position, color, is_backlight):
+    def set_adjacent_colors(self, position, color, is_backlight, fading=1):
         self.adjacent_calls.append((position, color, is_backlight))
 
     def _get_note_position(self, note, ledsettings):

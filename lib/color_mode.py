@@ -190,20 +190,38 @@ class Rainbow(ColorMode):
         self.colormap = getattr(ledsettings, "rainbow_colormap_safe", self.colormap_raw)
         if self.colormap not in cmap.colormaps:
             self.colormap = "Rainbow"
+        self._palette = None
+        self._position_colors = {}
 
     def NoteOn(self, midi_event: mido.Message, midi_time, midi_state, note_position):
-        shift = (time.time() - self.timeshift_start) * self.timeshift
-        rainbow_value = int((int(note_position) + self.offset + shift) * (
-                float(self.scale) / 100)) & 255
-        cmap_name = self.colormap if self.colormap in cmap.colormaps else "Rainbow"
-        try:
-            cmap.ensure_colormap_generated(cmap_name)
-            return cmap.colormaps[cmap_name][rainbow_value]
-        except Exception:
-            return cmap.colormaps.get("Rainbow", [(0, 0, 0)])[rainbow_value]
+        # Gamma and palette changes replace the underlying lookup table.
+        # Read an already generated table without entering the lazy-load lock.
+        palette = dict.get(cmap.colormaps, self.colormap)
+        if palette is None:
+            try:
+                palette = cmap.colormaps[self.colormap]
+            except Exception:
+                palette = cmap.colormaps.get("Rainbow")
+                if palette is None:
+                    return (0, 0, 0)
+        if palette is not self._palette:
+            self._palette = palette
+            self._position_colors.clear()
+        cached = self._position_colors.get(note_position)
+        if not self.timeshift and cached is not None:
+            return cached[1]
+
+        shift = (time.time() - self.timeshift_start) * self.timeshift if self.timeshift else 0
+        index = int((int(note_position) + self.offset + shift) * (self.scale / 100.0)) & 255
+        if cached is not None and index == cached[0]:
+            return cached[1]
+        color = palette[index]
+        self._position_colors[note_position] = (index, color)
+        return color
 
     def ColorUpdate(self, time_delta, led_pos, old_color):
-        return self.NoteOn(None, None, None, led_pos)
+        color = self.NoteOn(None, None, None, led_pos)
+        return color if color != old_color else None
 
 
 class SpeedColor(ColorMode):

@@ -48,6 +48,7 @@ def leds():
     ledstrip.led_number = backend.numPixels()
     ledstrip.ledsettings = SimpleNamespace(adjacent_mode="Off")
     ledstrip._pulse_leds = set()
+    ledstrip.active_pulses = []
     for name in ("keylist", "keylist_status", "keylist_sustained",
                  "keylist_external_software", "keylist_guide"):
         setattr(ledstrip, name, ActiveIndexList([0] * ledstrip.led_number))
@@ -136,6 +137,81 @@ def test_adjacent_pixels_and_pulse_wings_share_note_priority(leds):
         assert strip.getPixels() == [10, 10, 99, 99, 99, 99, 99, 99]
 
 
+def test_pulse_and_adjacent_writes_preserve_source_owned_guide(leds, monkeypatch):
+    from mido import Message
+    from lib.led_effects_processor import LEDEffectsProcessor
+    from lib.midi_event_processor import MIDIEventProcessor
+    from lib.midi_queues import MidiQueues
+    from webinterface import app_state
+
+    ledstrip, backend = leds
+    strip = ledstrip.strip
+    settings = ledstrip.ledsettings
+    settings.adjacent_mode = "Same"
+    settings.mode = "Pulse"
+    settings.skipped_notes = "Normal"
+    settings.color_mode = "Single"
+    settings.backlight_brightness_percent = settings.backlight_brightness = 0
+    settings.fadingspeed = settings.pulse_animation_speed = 100
+    settings.pulse_animation_distance = 3
+    settings.pulse_flicker_speed = 1
+    settings.pulse_flicker_strength = 0
+    settings.get_backlight_color = lambda _: 0
+    clock = [10.0]
+    monkeypatch.setattr("lib.midi_event_processor.Color", Color)
+    monkeypatch.setattr("lib.midi_event_processor.OFF_COLOR", Color(0, 0, 0))
+    monkeypatch.setattr("lib.led_effects_processor.Color", Color)
+    monkeypatch.setattr("lib.led_effects_processor.time.perf_counter", lambda: clock[0])
+    monkeypatch.setattr(app_state, "practice_active", False)
+    monkeypatch.setattr(ledstrip, "get_note_position", lambda note, _: note - 57)
+    midi = SimpleNamespace(queues=MidiQueues(), last_activity=0)
+    learning = SimpleNamespace(is_started_midi=False, hand_colorL=0, hand_colorList=[(0, 255, 0)])
+    menu = SimpleNamespace(screensaver_is_running=False)
+    color_mode = SimpleNamespace(NoteOn=lambda *args: (255, 0, 0), ColorUpdate=lambda *args: None)
+    handler = MIDIEventProcessor(midi, ledstrip, settings, None,
+                                 SimpleNamespace(is_recording=False, is_playing_midi=False),
+                                 learning, menu, color_mode)
+    effects = LEDEffectsProcessor(ledstrip, settings, menu, color_mode, 0, 10)
+    guide = Color(0, 255, 0)
+
+    midi.queues.enqueue_guide(Message("note_on", channel=1, note=60), clock[0])
+    assert handler.process_guide_events()
+    strip.show()
+    assert strip.getPixels()[3] == guide
+
+    handler.handle_note_on(Message("note_on", note=61), clock[0], 4)
+    clock[0] += 0.02
+    ledstrip.set_adjacent_colors(4, Color(255, 0, 0), False)
+    assert effects.process_fade_effects(0.02)
+    strip.show()
+    assert strip.getPixels()[3] == guide
+
+    handler.handle_note_on(Message("note_on", note=60), clock[0], 3)
+    assert ledstrip.keylist_guide[3]
+    import sys
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace())
+    from visualizer import VisualizerApp
+    app = VisualizerApp.__new__(VisualizerApp)
+    app.backlight_cleared = True
+    app.check_activity_backlight(ledstrip, settings, midi, midi.last_activity)
+    strip.show()
+    assert strip.getPixels()[3] == guide
+    handler.handle_note_off(Message("note_off", note=60), clock[0], 3)
+    handler.handle_note_off(Message("note_off", note=61), clock[0], 4)
+    clock[0] += 0.2
+    effects.process_fade_effects(0.2)
+    strip.show()
+    assert strip.getPixels()[3] == guide
+    assert ledstrip.active_pulses == []
+
+    midi.queues.enqueue_guide(Message("note_off", note=60), clock[0])
+    assert handler.process_guide_events()
+    strip.show()
+    backend.wait_for([0] * ledstrip.led_number)
+    assert strip.getPixels() == [0] * ledstrip.led_number
+
+
 def test_retired_note_ownership_cannot_leave_a_ghost_when_animation_stops(leds):
     ledstrip, _ = leds
     strip = ledstrip.strip
@@ -146,6 +222,29 @@ def test_retired_note_ownership_cannot_leave_a_ghost_when_animation_stops(leds):
         ledstrip.keylist_status[2] = ledstrip.keylist[2] = 0
         strip.show()
     assert strip.getPixels() == [5] * 8
+
+
+def test_fade_retires_pixel_ownership_even_when_the_output_rgb_is_already_idle(leds, monkeypatch):
+    from lib.led_effects_processor import LEDEffectsProcessor
+
+    monkeypatch.setattr("lib.led_effects_processor.Color", Color)
+    ledstrip, _ = leds
+    strip = ledstrip.strip
+    settings = ledstrip.ledsettings
+    settings.mode = "Fading"
+    settings.fadingspeed = 1000
+    settings.backlight_brightness_percent = 0
+    settings.get_backlight_color = lambda _: 0
+    ledstrip.keylist[3] = 1
+    strip.setPixelColor(3, 0)
+    strip.show()
+    effects = LEDEffectsProcessor(ledstrip, settings, SimpleNamespace(screensaver_is_running=False),
+                                  SimpleNamespace(ColorUpdate=lambda *args: None), 0, 10)
+    if effects.process_fade_effects(0.005):
+        strip.show()
+    with strip.animation() as animation:
+        animation.fill_background(0x123456)
+        assert strip.getPixels()[3] == 0x123456
 
 
 def test_leaving_pulse_mode_retires_wing_ownership_and_pixels(leds):

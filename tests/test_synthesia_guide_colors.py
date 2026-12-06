@@ -95,6 +95,63 @@ def test_finger_based_notes_keep_rainbow_animation(rainbow_scene):
     assert scene.pixels[0] == (0, 255, 0)
 
 
+@pytest.mark.parametrize("velocity", [31, 127])
+@pytest.mark.parametrize("sustain", [0, 127])
+def test_velocity_holds_its_attack_intensity_and_releases_at_midi_transitions(
+        rainbow_scene, velocity, sustain):
+    scene = rainbow_scene
+    scene.settings.mode = "Velocity"
+    scene.settings.get_backlight_color = lambda _: 0
+    scene.effects.color_mode.timeshift = 0
+    scene.processor.handle_note_on(mido.Message("note_on", velocity=velocity), 0, 0)
+    expected = (int(255 * (velocity / 127)), 0, 0)
+    assert scene.pixels[0] == expected
+    for _ in range(12):
+        assert not scene.effects.process_fade_effects(0.1)
+    assert scene.pixels[0] == expected
+    scene.processor.handle_control_change(mido.Message("control_change", control=64, value=sustain), 2)
+    scene.processor.handle_note_off(mido.Message("note_off"), 2, 0)
+    if sustain:
+        assert scene.pixels[0] == expected
+        scene.effects.process_fade_effects(0.05)
+        scene.effects.process_fade_effects(0.01)
+        assert 0 < scene.pixels[0][0] < expected[0]
+        scene.processor.handle_control_change(mido.Message("control_change", control=64, value=0), 3)
+    assert scene.pixels[0] == (0, 0, 0)
+
+
+def test_rainbow_updates_only_when_visible_and_reuses_static_palette(monkeypatch, rainbow_scene):
+    scene = rainbow_scene
+    calls = []
+
+    class Palette(list):
+        def __getitem__(self, value):
+            calls.append(value)
+            return super().__getitem__(value)
+
+    original = color_module.cmap.colormaps["Rainbow"]
+    monkeypatch.setitem(color_module.cmap.colormaps, "Rainbow", Palette(original))
+    scene.settings.rainbow_timeshift = 0
+    scene.effects.color_mode.LoadSettings(scene.settings)
+    scene.processor.handle_note_on(mido.Message("note_on"), 0, 0)
+    for _ in range(12):
+        assert not scene.effects.process_fade_effects(0.005)
+    assert calls == [0]
+    assert not scene.effects.needs_effect_tick
+
+    scene.settings.rainbow_timeshift = 1
+    scene.effects.color_mode.LoadSettings(scene.settings)
+    assert not scene.effects.process_fade_effects(0.005)
+    assert scene.effects.needs_effect_tick
+    scene.clock[0] = 1.0
+    assert scene.effects.process_fade_effects(0.005)
+    assert scene.pixels[0] == (0, 255, 0)
+    assert not scene.effects.process_fade_effects(0.005)
+    monkeypatch.setitem(color_module.cmap.colormaps, "Rainbow", Palette([(0, 0, 255)] * 256))
+    assert scene.effects.process_fade_effects(0.005)
+    assert scene.pixels[0] == (0, 0, 255)
+
+
 @pytest.mark.parametrize("channel", [11, 12])
 def test_external_release_clears_marker_and_led(rainbow_scene, channel):
     scene = rainbow_scene
@@ -133,14 +190,14 @@ def test_explicit_guide_lights_full_brightness_until_release(rainbow_scene, mode
     scene.processor.handle_note_on(mido.Message('note_on', channel=channel, velocity=1), 0, 0, is_guide=True)
     assert scene.ledstrip.keylist_guide == [1]
     assert scene.pixels[0] == expected
-    assert scene.ledstrip.keylist[0] >= 1000
+    assert scene.ledstrip.keylist[0] == 0
     assert scene.ledstrip.active_pulses == []
     scene.clock[0] = 1.0
     scene.effects.process_fade_effects(0.1)
     assert scene.pixels[0] == expected
-    assert scene.ledstrip.keylist[0] >= 1000
+    assert scene.ledstrip.keylist[0] == 0
     # Synthesia releases guide lights on channel 0, independently of pedal.
-    scene.processor.handle_note_off(mido.Message('note_off', channel=0), 1, 0)
+    scene.processor.handle_note_off(mido.Message('note_off', channel=0), 1, 0, is_guide=True)
     assert scene.ledstrip.keylist_guide == [0]
     assert scene.ledstrip.keylist_external_software == [0]
     if mode != 'Fading':
@@ -166,7 +223,7 @@ def test_guides_are_not_recorded_as_performance(rainbow_scene):
     scene.settings.mode = 'Fading'
     scene.processor.saving = SimpleNamespace(is_recording=True, add_track=Mock())
     scene.processor.handle_note_on(mido.Message('note_on', channel=1, velocity=1), 0, 0, is_guide=True)
-    scene.processor.handle_note_off(mido.Message('note_off', channel=0), 1, 0)
+    scene.processor.handle_note_off(mido.Message('note_off', channel=0), 1, 0, is_guide=True)
     scene.processor.saving.add_track.assert_not_called()
 
 
@@ -194,6 +251,20 @@ def test_source_aware_guide_lane_renders_and_clears(rainbow_scene, monkeypatch):
     assert scene.processor.process_guide_events()
     assert scene.ledstrip.keylist_guide == [0]
     assert scene.pixels[0] == (0, 0, 0)
+
+
+def test_finger_based_source_guide_keeps_animated_rainbow(rainbow_scene, monkeypatch):
+    scene = rainbow_scene
+    scene.settings.skipped_notes = "Finger-based"
+    queues = make_guide_queue_scene(scene, monkeypatch)
+    queues.enqueue_guide(mido.Message("note_on", channel=1, note=60), 0)
+    assert scene.processor.process_guide_events()
+    assert scene.pixels[0] == (255, 0, 0)
+
+    scene.clock[0] = 1.0
+    assert scene.effects.process_fade_effects(0)
+    assert scene.pixels[0] == (0, 255, 0)
+    assert scene.ledstrip.keylist_guide[0] == 1
 
 
 def test_reset_clears_guides_without_erasing_regular_notes(rainbow_scene, monkeypatch):
