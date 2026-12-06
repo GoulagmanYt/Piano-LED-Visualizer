@@ -20,3 +20,14 @@ Piano-LED-Visualizersafe.code-workspace
 /.agents
 .codexignore
 AGENTS.md
+/Docs/designs
+goldfish_review_report.md
+Docs/audit_initial.md
+2026-12-05_DRIFT_REPORT.md
+lib/README.md
+scripts/README.md
+tools/README.md
+webinterface/README.md
+webinterface/static/js/lib/README.md
+webinterface/static/js/README.md
+webinterface/static/README.md

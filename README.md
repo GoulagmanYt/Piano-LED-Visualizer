@@ -9,7 +9,7 @@ Light up piano keys as you play. Piano LED Visualizer runs on a Raspberry Pi and
 
 This fork of [onlaj/Piano-LED-Visualizer](https://github.com/onlaj/Piano-LED-Visualizer) targets the Raspberry Pi Zero 2 W. Work here focuses on MIDI delivery, reconnecting devices, reducing idle CPU use and integrating with [OSC Midi Tool](https://github.com/GoulagmanYt/RTP-OSC-Midi-tool).
 
-[Installation](#installation) · [MIDI setup](#midi-setup) · [Documentation](#documentation) · [Development](#development)
+[Installation](#installation) · [MIDI setup](#midi-setup) · [Documentation](#documentation) · [Repository map](#repository-map) · [Development](#development)
 
 ## Features
 
@@ -115,6 +115,72 @@ On legacy installations using system Python instead of `.venv`, use `sudo python
 | [Cover detection](Docs/cover_detection.md) | Piano cover sensor setup |
 | [Architecture](Docs/architecture.md) | Runtime components, MIDI routing and resource ownership |
 | [Performance and measurements](Docs/performance.md) | Benchmark methods, latency, delivery and recorded results |
+
+## Repository map
+
+### System overview
+
+On the Pi, systemd starts a single Python application for MIDI, LED rendering, LCD controls and the web interface. When enabled, the web interface serves HTTP through Waitress and runs a separate asyncio WebSocket server in the same process. The RTP-MIDI daemon runs as a separate service. [`systemd/visualizer.service:ExecStart`](systemd/visualizer.service), [`lib/webinterface_manager.py:WebInterfaceManager.setup_web_interface`](lib/webinterface_manager.py), [`autoinstall.sh:apply_default_runtime_tuning`](autoinstall.sh)
+
+```mermaid
+flowchart LR
+    MIDI["USB MIDI / rtpmidid"] --> Ports["MidiPorts"]
+    Browser["Browser"] <-->|"MIDI via WebSocket"| WS["WebSocket /learning"]
+    WS --> Ports
+    Ports --> Queues["MidiQueues"]
+    Song["Local MIDI file"] --> Scheduler["MidiPlaybackScheduler"]
+    Scheduler --> Queues
+    Queues --> Render["MIDIEventProcessor + LEDEffectsProcessor"]
+    Render --> Strip["AsyncPixelStrip"]
+    Strip --> LED["LED strip or emulator"]
+    Queues --> Output["MIDI output worker"]
+    Queues --> WS
+```
+
+See the [runtime architecture](Docs/architecture.md) for recording, guided practice, the Synthesia bridge and resource ownership.
+
+### Local interface and invariants
+
+| Entry point | Responsibility |
+| --- | --- |
+| [`visualizer.py:__main__`](visualizer.py) | Builds `VisualizerApp`, runs the render loop and invokes shutdown from a `finally` block. See [`lib/argument_parser.py:ArgumentParser.parse_arguments`](lib/argument_parser.py) for options such as `--port`, `--webinterface` and `--leddriver`. |
+| [`systemd/visualizer.service:ExecStart`](systemd/visualizer.service) | Runs the same entry point from the installed virtual environment. The unit configures automatic restart. |
+| [`autoinstall.sh:detect_platform`](autoinstall.sh) | Checks the target OS and architecture before the installer changes the Pi. The shell installer configures the OS, installs the application and its services, and schedules a reboot. |
+| [`scripts/image-install.sh`](scripts/image-install.sh) | Provisions the Raspberry Pi image in the [image build workflow](.github/workflows/main.yml). |
+| [`scripts/reliable_update.py:main`](scripts/reliable_update.py) | Runs updates from the command line or when launched by [`lib/platform.py:PlatformRasp.update_visualizer`](lib/platform.py). Checks service health after activation. |
+| [`webinterface/__init__.py:start_server`](webinterface/__init__.py) | Serves the `/learning` and `/ledemu` WebSocket paths on port 8765. The HTTP app uses a separately configurable port, with 80 as the fallback. See [`lib/webinterface_manager.py:WebInterfaceManager.setup_web_interface`](lib/webinterface_manager.py). |
+
+- One process at a time holds the advisory lock on `visualizer.py`. [`visualizer.py:VisualizerApp.ensure_singleton`](visualizer.py)
+- The render loop processes incoming MIDI before effects. LCD refresh, settings persistence and hotspot maintenance run in the housekeeping thread. [`visualizer.py:VisualizerApp.run`](visualizer.py), [`visualizer.py:VisualizerApp._housekeeping_loop`](visualizer.py)
+
+### Subdirectories and system boundaries
+
+| Location | Responsibility and dependencies |
+| --- | --- |
+| [`lib/`](./lib/README.md) | Runtime components. Mido and python-rtmidi connect to MIDI ports, with ALSA on the Pi. NumPy, Pillow and webcolors support color and display processing. RPi.GPIO, spidev and rpi-ws281x provide hardware access. |
+| [`webinterface/`](./webinterface/README.md) | Flask HTTP routes and templates, Waitress, WebSockets and browser assets. Node.js and Tailwind are used to rebuild CSS. |
+| [`scripts/`](./scripts/README.md) | Pi installation, updates, service administration and live measurements. Platform scripts use Linux services and hardware tooling. |
+| [`tools/`](./tools/README.md) | Standalone measurement and plotting entry points. |
+| [`systemd/`](systemd/visualizer.service) · [CI workflows](.github/workflows/) | Runtime service, Python regression checks and Raspberry Pi image build. |
+| [`config/`](config/) · [`data/`](data/) | XML defaults, menu and sequences, plus SQLite user profiles and practice data. |
+| [`Songs/`](Songs/) · [`Colormaps/`](Colormaps/) | MIDI and MusicXML assets, and color maps loaded by the runtime. |
+| [`tests/`](tests/) · [`Docs/`](Docs/) | Regression tests and device examples, plus architecture, installation and published measurements. |
+
+[Python runtime dependencies](requirements.txt) · [Python test dependencies](requirements-dev.txt) · [Browser asset build](webinterface/package.json)
+
+### Global invariants
+
+- MIDI rendering and forwarding have separate queues. Publishing to web clients runs outside the render loop. [`lib/midi_queues.py:MidiQueues`](lib/midi_queues.py), [`webinterface/__init__.py:broadcast_midi_to_clients`](webinterface/__init__.py)
+- Shutdown attempts to close LED output, stop learning and playback, close MIDI and save pending settings. It logs incomplete cleanup and defers GPIO cleanup if the LED/DMA owner retains the device. [`visualizer.py:VisualizerApp.shutdown`](visualizer.py)
+
+### Global side effects
+
+- The application updates `config/settings.xml`, writes MIDI recordings into `Songs/`, and persists profiles, scores and saved practice settings in `data/profiles.db` by default. [`lib/usersettings.py:UserSettings.save_changes`](lib/usersettings.py), [`lib/savemidi.py:SaveMIDI.save`](lib/savemidi.py), [`lib/profile_manager.py:ProfileManager`](lib/profile_manager.py)
+- Runtime drivers send MIDI messages and LED frames. When the web interface is enabled, HTTP and WebSocket listeners share the configured listen IP. [`lib/midiports.py:MidiPorts`](lib/midiports.py), [`lib/async_strip.py:AsyncPixelStrip`](lib/async_strip.py), [`lib/webinterface_manager.py:WebInterfaceManager.setup_web_interface`](lib/webinterface_manager.py), [`webinterface/__init__.py:start_server`](webinterface/__init__.py)
+
+### System verification
+
+From the repository root in the configured Linux development environment, run `python -m pytest -q`. See [the test workflow](.github/workflows/tests.yml) and [pytest configuration](pyproject.toml).
 
 ## Development
 

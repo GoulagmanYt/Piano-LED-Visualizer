@@ -86,6 +86,7 @@ Les modifications locales du code bloquent la mise à jour.
 | [Périphériques externes](Docs/external_devices.md) | Boutons, capteurs et commandes |
 | [Détection du couvercle](Docs/cover_detection.md) | Installation du capteur |
 | [Architecture](Docs/architecture.md) | Modules, routage et gestion des ressources |
+| [Cartographie du dépôt](README.md#repository-map) | Points d’entrée, dépendances et liens vers les contrats des modules |
 | [Performances et mesures](Docs/performance.md) | Méthodes, résultats et limites |
 
 Les mesures logicielles publiées ne représentent pas une mesure physique
