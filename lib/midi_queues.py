@@ -30,6 +30,8 @@ class MidiQueues:
         self.learning_piano_queue = deque()
         self.file_queue = deque()
         self.websocket_queue = deque()
+        self.websocket_maxlen = max(1, websocket_maxlen)
+        self.websocket_reserve = min(self.websocket_maxlen // 2, max(2, min(32, self.websocket_maxlen // 8)))
         self.live_forward_queue = deque()
         self.scheduled_forward_queue = []
         self._scheduled_sequence = itertools.count()
@@ -184,12 +186,17 @@ class MidiQueues:
         if timestamp is None:
             timestamp = time.perf_counter()
         with self._lock:
-            return self.queue_with_policy(
-                self.websocket_queue,
-                (msg, timestamp),
-                "websocket_input",
-                reserve_slots=self._reserve_slots_for(self.websocket_queue),
-            )
+            return self._enqueue_websocket_input(self.websocket_queue, (msg, timestamp), "websocket_input")
+
+    def _enqueue_websocket_input(self, queue, item, source):
+        event_type = self.classify_message(item[0])
+        limit = self.websocket_maxlen
+        if event_type not in ("note_off", "control_change"):
+            limit -= self.websocket_reserve
+        if len(queue) >= limit:
+            self._increment_drop(f"{source}_{event_type}")
+            return False
+        return self.queue_with_policy(queue, item, source)
 
     def enqueue_all_live(self, msg, timestamp=None, source="rtp_rx", is_note=False):
         """Fan out input and return whether the forwarder needs a wakeup."""
@@ -235,9 +242,12 @@ class MidiQueues:
         with self._lock:
             if not self.forwarding_enabled:
                 return False
+            item = (msg, timestamp, source)
+            if source == "websocket":
+                return self._enqueue_websocket_input(self.live_forward_queue, item, source)
             return self.queue_with_policy(
                 self.live_forward_queue,
-                (msg, timestamp, source),
+                item,
                 source,
                 reserve_slots=self._reserve_slots_for(self.live_forward_queue),
             )

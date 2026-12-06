@@ -3,6 +3,9 @@
 import unittest
 from unittest.mock import patch
 
+import mido
+import pytest
+
 from lib.midiports import MidiPorts
 
 
@@ -23,6 +26,99 @@ class DummyPort:
 
     def send(self, _msg):
         pass
+
+
+@pytest.fixture
+def websocket_midiports(monkeypatch):
+    monkeypatch.setenv("PLV_RUNTIME_DIAGNOSTICS", "1")
+    with patch("lib.midiports._get_cached_input_names", return_value=[]), patch.object(
+        MidiPorts, "setup_ports"
+    ), patch.object(MidiPorts, "start_background_workers"):
+        ports = MidiPorts(DummySettings({}))
+    ports.queues.set_forwarding_enabled(True)
+    return ports
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "midi_eventnote_on channel=15 note=127 velocity=127 time=0.25",
+            mido.Message("note_on", channel=15, note=127, velocity=127, time=0.25),
+        ),
+        (
+            "note_off channel=5 note=23 velocity=0",
+            mido.Message("note_off", channel=5, note=23, velocity=0),
+        ),
+        (
+            "note_on channel=2 note=54 velocity=0",
+            mido.Message("note_on", channel=2, note=54, velocity=0),
+        ),
+        (
+            "midi_event control_change channel=3 controller=64 value=127 time=1e-3 extra=ignored",
+            mido.Message("control_change", channel=3, control=64, value=127, time=0.001),
+        ),
+        (
+            "control_change controller=63 control=64 value=0",
+            mido.Message("control_change", control=64, value=0),
+        ),
+    ],
+)
+def test_websocket_midi_preserves_supported_messages(websocket_midiports, text, expected):
+    ports = websocket_midiports
+
+    assert ports.add_websocket_midi_message(text) is True
+
+    (rendered, received_at), = ports.websocket_midi_queue
+    assert rendered == expected
+    assert list(ports.live_forward_queue) == [(expected, received_at, "websocket")]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        b"note_on note=60",
+        " ",
+        "midi_eventunsupported_payload",
+        "note_on channel=16 note=60 velocity=70",
+        "note_on channel=private_payload note=60 velocity=70",
+        "note_on note=128 velocity=70",
+        "note_on note=-1 velocity=70",
+        "note_on note=60 velocity=7.5",
+        "note_on note=60 velocity=128",
+        "note_off note=60 time=nan",
+        "note_off note=60 time=inf",
+        "note_off note=60 time=1e1000",
+        "control_change controller=128 control=64 value=0",
+        "control_change control=64 value=-1",
+        "control_change control=64 value",
+        "control_change control=64 value=0 note=broken",
+        "note_on note=60 velocity=70 " + (" " * 4096),
+    ],
+)
+def test_websocket_midi_rejects_malformed_input_before_any_queue(websocket_midiports, text):
+    ports = websocket_midiports
+
+    accepted = ports.add_websocket_midi_message(text)
+
+    assert not ports.websocket_midi_queue
+    assert not ports.live_forward_queue
+    assert ports.last_activity == 0
+    assert ports.runtime_diagnostics.snapshot()["counters"] == {"websocket_midi_rejected": 1}
+    assert accepted is False
+
+
+def test_websocket_midi_rejection_logs_only_static_reason(websocket_midiports, caplog):
+    ports = websocket_midiports
+
+    for raw_value in ("client_first_value", "client_second_value"):
+        ports.add_websocket_midi_message(f"note_on note=60 velocity={raw_value}")
+
+    assert ports.runtime_diagnostics.snapshot()["counters"] == {"websocket_midi_rejected": 2}
+    assert [record.getMessage() for record in caplog.records] == [
+        "Rejected WebSocket MIDI input (invalid field)",
+    ]
 
 
 class TestMidiPortsBehavior(unittest.TestCase):

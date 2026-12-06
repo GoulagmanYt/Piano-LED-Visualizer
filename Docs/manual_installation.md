@@ -52,6 +52,25 @@ or local console first, then choose a PSK with the hidden prompt provided by
 [Wi-Fi setup](wifi_setup.md) for both access paths. No public fallback PSK is
 used if provisioning is missing or invalid.
 
+## Private LAN access
+
+The HTTP interface and WebSocket server (port 8765) listen on all IPv4
+interfaces when `web_listen_ip` is unset or `0.0.0.0`. Set `web_listen_ip` to
+the desired local address to restrict both listeners. Use these services only
+on a trusted private LAN or the device hotspot. Anyone who can reach the HTTP
+API or connect as a native WebSocket client has access to those interfaces.
+The origin checks limit actions by other browser sites. Native clients can
+omit the WebSocket Origin header. Same-host browser WebSocket connections
+can use a different HTTP port. `PLV_ALLOW_CROSS_SITE=1` bypasses the origin
+checks for deployments that need it, such as a proxy that rewrites the host.
+
+The WebSocket server admits eight active clients across `/learning` and
+`/ledemu`. Each client can send a burst of 256 messages, with tokens refilled
+at 256 messages per second. The transport limits incoming messages to 8 KiB
+and MIDI text to 4,096 characters, including the text inside a JSON wrapper.
+See [WebSocket delivery and limits](architecture.md#websocket-delivery-and-limits)
+for queue behavior when a client falls behind.
+
 ## Diagnostics and updates
 
 ```bash

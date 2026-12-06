@@ -70,6 +70,36 @@ animations. Each view owns its pixels and releases its layer when it exits.
 Changing the background does not remove active notes. `Disabled` clears the
 musical state, forces the output to black and invalidates old frames and views.
 
+## WebSocket delivery and limits
+
+For `/learning`, ordered delivery starts when the dispatcher admits a batch
+to the clients present at the drain. The practice producer wakes the
+dispatcher and retains up to 100 pending notes, subject to practice being
+active for delivery. The learning outbox is polled and retains the newest
+4,096 messages up to 2 MiB of UTF-8 payload. Within a drain, practice
+messages precede learning messages. Dispatch interleaves each enqueue with
+writer progress, even when both producers are full.
+
+Each connection has one writer, a FIFO of 100 pending messages and a 1 MiB
+payload budget that includes the send in flight. Payload strings are shared
+across clients. If either limit is reached, or a send takes more than two
+seconds, the server drops that client's backlog and closes the connection.
+Disconnect and shutdown cancel pending writes. A new connection starts with
+live delivery. When the last client has left, the next subscription clears
+the old learning outbox and any active practice backlog. The practice page
+releases held notes in its iframe on disconnect or page exit.
+
+The two routes share the eight-client limit. Up to 16 TCP connections can
+be open at once, including opening handshakes and closing clients. Opening
+handshakes time out after five seconds. The transport sets a 16-frame receive
+high-water mark, a 32 KiB write high-water mark and a two-second close
+timeout per socket. Network MIDI admission stops at 1,000 pending
+messages in either the render or live-forward lane and reserves the final
+32 slots for releases and controllers. Physical MIDI forwarding keeps its
+existing lossless queue policy. These limits describe retained payload and
+queue capacity. Process memory also includes interpreter and network
+transport overhead.
+
 ## Resources and shutdown
 
 Input callbacks pass messages to queues; native output and rendering run in

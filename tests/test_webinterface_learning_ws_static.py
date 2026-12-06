@@ -3,21 +3,6 @@
 from pathlib import Path
 
 
-def test_learning_websocket_uses_centralized_broadcasting():
-    source = Path("webinterface/__init__.py").read_text(encoding="utf-8")
-
-    assert "async def send_batch" in source
-    assert "learning_outbox.drain()" in source
-    assert "send_messages" not in source
-
-
-def test_learning_and_broadcast_use_client_snapshots_before_sending():
-    source = Path("webinterface/__init__.py").read_text(encoding="utf-8")
-
-    assert "list(app_state.websocket_midi_clients)" in source
-    assert ".discard(websocket)" in source
-
-
 def test_ports_page_midi_logging_checkbox_syncs_on_and_off():
     source = Path("webinterface/static/js/ui.js").read_text(encoding="utf-8")
 

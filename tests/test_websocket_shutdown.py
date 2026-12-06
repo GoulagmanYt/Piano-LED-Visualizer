@@ -1,11 +1,15 @@
 import asyncio
+import json
 import threading
+from contextlib import AsyncExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 import webinterface as web_mod
+from lib.broadcast_outbox import BroadcastOutbox
+from webinterface.midi_broadcast import MidiBroadcaster
 
 
 @pytest.fixture
@@ -14,21 +18,23 @@ def running_server(monkeypatch, request):
     closed = threading.Event()
     broadcast_closed = threading.Event()
     errors = []
-    address = SimpleNamespace(port=None)
+    address = SimpleNamespace(port=None, host=None)
     real_serve = web_mod.websockets.serve
+    real_broadcast = web_mod.broadcast_midi_to_clients
     use_network = getattr(request, "param", False)
     loop = asyncio.new_event_loop()
     loop.set_exception_handler(lambda _loop, context: errors.append(context))
 
     class Server:
-        def __init__(self, handler, host, _port):
+        def __init__(self, handler, host, _port, **options):
             self.handler = handler
-            self.host = host
+            address.host = host
+            self.options = options
             self.server = None
 
         async def __aenter__(self):
             if use_network:
-                self.server = await real_serve(self.handler, self.host, 0, close_timeout=1)
+                self.server = await real_serve(self.handler, address.host, 0, **self.options)
                 address.port = self.server.sockets[0].getsockname()[1]
             entered.set()
             return self
@@ -41,15 +47,16 @@ def running_server(monkeypatch, request):
             await asyncio.sleep(0)
             closed.set()
 
-    async def broadcast(_event):
+    async def broadcast(event, **kwargs):
         try:
-            await asyncio.Future()
+            await real_broadcast(event, **kwargs)
         finally:
             broadcast_closed.set()
 
     queue = web_mod.WakeableDeque()
     monkeypatch.setattr(web_mod.webinterface, "websocket_midi_send", queue)
     monkeypatch.setattr(web_mod.app_state, "usersettings", SimpleNamespace(get_setting_value=lambda _key: "127.0.0.1"))
+    monkeypatch.setattr(web_mod.app_state, "websocket_midi_clients", set())
     monkeypatch.setattr(web_mod.websockets, "serve", Server)
     monkeypatch.setattr(web_mod, "broadcast_midi_to_clients", broadcast)
 
@@ -142,3 +149,204 @@ def test_stop_closes_an_actual_websocket_connection(running_server):
     assert state.errors == []
     assert state.closed.is_set()
     assert state.loop.is_closed()
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
+@pytest.mark.parametrize(("origin", "override", "allowed"), [
+    (None, False, True),
+    ("http://127.0.0.1:8080", False, True),
+    ("http://other.example", False, False),
+    ("http://[", False, False),
+    ("http://other.example", True, True),
+])
+def test_learning_route_checks_origin_and_midi_shape(running_server, monkeypatch, origin, override, allowed):
+    monkeypatch.delenv("PLV_ALLOW_CROSS_SITE", raising=False)
+    if override:
+        monkeypatch.setenv("PLV_ALLOW_CROSS_SITE", "1")
+    received = []
+    done = threading.Event()
+    valid = ["midi_event note_on note=60", "note_off note=60", "control_change control=64 value=0"]
+
+    def parse(message):
+        received.append(message)
+        if message == valid[-1]:
+            done.set()
+
+    monkeypatch.setattr(web_mod.app_state, "midiports", SimpleNamespace(add_websocket_midi_message=parse))
+    address = running_server.address
+    assert address.host == "127.0.0.1"
+
+    async def exchange():
+        async with web_mod.websockets.connect(f"ws://127.0.0.1:{address.port}/learning", origin=origin) as client:
+            if not allowed:
+                await asyncio.wait_for(client.wait_closed(), timeout=2)
+                assert client.close_code == 1008
+                return
+            for invalid in [None, 42, False, [], {"note": 60}, "x" * 4097]:
+                await client.send(json.dumps({"type": "midi_message", "data": invalid}))
+            await client.send(b"midi_event note_on note=60")
+            await client.send(valid[0])
+            await client.send(json.dumps({"type": "midi_message", "data": valid[1]}))
+            await client.send(valid[2])
+            assert await asyncio.to_thread(done.wait, 2)
+
+    asyncio.run(exchange())
+    assert received == (valid if allowed else [])
+    assert running_server.errors == []
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
+def test_websocket_connection_and_message_limits(running_server, monkeypatch):
+    monkeypatch.setattr(web_mod, "MAX_WEBSOCKET_CLIENTS", 2)
+    monkeypatch.setattr(web_mod, "WEBSOCKET_MESSAGES_PER_SECOND", 4)
+    url = f"ws://127.0.0.1:{running_server.address.port}/learning"
+
+    async def exercise_limits():
+        async with AsyncExitStack() as stack:
+            healthy = await stack.enter_async_context(web_mod.websockets.connect(url))
+            flooding = await stack.enter_async_context(web_mod.websockets.connect(url))
+            async with web_mod.websockets.connect(url) as excess:
+                await asyncio.wait_for(excess.wait_closed(), timeout=2)
+                assert excess.close_code == 1013
+            for _ in range(5):
+                await flooding.send("invalid")
+            await asyncio.wait_for(flooding.wait_closed(), timeout=2)
+            assert flooding.close_code == 1008
+            await healthy.send("invalid")
+            assert healthy.close_code is None
+            await healthy.send("x" * (web_mod.MAX_WEBSOCKET_FRAME_BYTES + 1))
+            await asyncio.wait_for(healthy.wait_closed(), timeout=2)
+            assert healthy.close_code == 1009
+
+    asyncio.run(exercise_limits())
+    assert running_server.errors == []
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
+def test_opening_handshakes_count_toward_the_transport_limit(running_server, monkeypatch):
+    monkeypatch.setattr(web_mod, "MAX_WEBSOCKET_TRANSPORTS", 2)
+    address = running_server.address
+
+    async def hold_handshakes():
+        _, first = await asyncio.open_connection(address.host, address.port)
+        second = third = None
+        try:
+            _, second = await asyncio.open_connection(address.host, address.port)
+            reader, third = await asyncio.open_connection(address.host, address.port)
+            try:
+                assert await asyncio.wait_for(reader.read(1), 2) == b""
+            except ConnectionResetError:
+                pass  # The excess transport can close with a reset on Windows.
+        finally:
+            for writer in (first, second, third):
+                if writer is not None:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except ConnectionResetError:
+                        pass
+
+    asyncio.run(hold_handshakes())
+    assert running_server.errors == []
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
+def test_reconnecting_learning_client_starts_with_live_delivery(running_server, monkeypatch):
+    seen = threading.Event()
+    outbox = BroadcastOutbox()
+    monkeypatch.setattr(web_mod.app_state, "practice_active", True)
+    monkeypatch.setattr(web_mod.app_state, "learning", SimpleNamespace(socket_send=outbox))
+    monkeypatch.setattr(
+        web_mod.app_state, "midiports", SimpleNamespace(add_websocket_midi_message=lambda _: seen.set()),
+    )
+    state = running_server
+    url = f"ws://127.0.0.1:{state.address.port}/learning"
+
+    async def publish_during_disconnect():
+        async with asyncio.timeout(2):
+            while web_mod.app_state.websocket_midi_clients:
+                await asyncio.sleep(0)
+        state.queue.append("old practice")
+        outbox.append("old learning")
+
+    async def reconnect():
+        async with web_mod.websockets.connect(url) as first:
+            await first.send("midi_event note_on")
+            assert await asyncio.to_thread(seen.wait, 2)
+            state.queue.append("initial")
+            assert await asyncio.wait_for(first.recv(), 2) == "initial"
+        seen.clear()
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(publish_during_disconnect(), state.loop))
+        async with web_mod.websockets.connect(url) as second:
+            await second.send("midi_event note_off")
+            assert await asyncio.to_thread(seen.wait, 2)
+            state.queue.append("fresh practice")
+            outbox.append("fresh learning")
+            assert await asyncio.wait_for(second.recv(), 2) == "fresh practice"
+            assert await asyncio.wait_for(second.recv(), 2) == "fresh learning"
+
+    asyncio.run(reconnect())
+    assert running_server.errors == []
+
+
+@pytest.mark.parametrize("running_server", [True], indirect=True)
+def test_ledemu_still_sends_settings_and_frames(running_server, monkeypatch):
+    pixels = [0x123456, 0]
+    strip = SimpleNamespace(getPixels=lambda: pixels)
+    ledstrip = SimpleNamespace(led_gamma=2.2, reverse=False, WEBEMU_FPS=60, strip=strip)
+    monkeypatch.setattr(web_mod.app_state, "ledstrip", ledstrip)
+    monkeypatch.setattr(web_mod.app_state, "ledemu_pause", False)
+    url = f"ws://127.0.0.1:{running_server.address.port}/ledemu"
+
+    async def read_frames():
+        async with web_mod.websockets.connect(url) as client:
+            assert json.loads(await asyncio.wait_for(client.recv(), 2)) == {
+                "settings": {"gamma": 2.2, "reverse": False},
+            }
+            assert json.loads(await asyncio.wait_for(client.recv(), 2)) == {"leds": pixels}
+
+    asyncio.run(read_frames())
+    assert running_server.errors == []
+
+
+def test_disconnect_and_stop_cancel_pending_writes_and_stalled_closes():
+    class StalledSocket:
+        def __init__(self):
+            self.sent = asyncio.Event()
+            self.send_cancelled = asyncio.Event()
+            self.closing = asyncio.Event()
+            self.close_cancelled = asyncio.Event()
+            self.transport_aborted = asyncio.Event()
+            self.transport = SimpleNamespace(abort=self.transport_aborted.set)
+
+        async def send(self, _message):
+            self.sent.set()
+            try:
+                await asyncio.Future()
+            finally:
+                self.send_cancelled.set()
+
+        async def close(self):
+            self.closing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                self.close_cancelled.set()
+
+    async def exercise_cleanup():
+        disconnected, overflowing, pending = StalledSocket(), StalledSocket(), StalledSocket()
+        broadcaster = MidiBroadcaster({disconnected, overflowing, pending})
+        await broadcaster.publish(["first", "second"], (disconnected, overflowing, pending))
+        assert all(ws.sent.is_set() for ws in (disconnected, overflowing, pending))
+        await broadcaster.disconnect(disconnected)
+        assert disconnected.send_cancelled.is_set()
+        await broadcaster.publish(["overflow"] * 100, (overflowing,))
+        await asyncio.wait_for(overflowing.closing.wait(), 1)
+        assert overflowing.send_cancelled.is_set()
+        await asyncio.wait_for(broadcaster.stop(), 1)
+        assert overflowing.close_cancelled.is_set()
+        assert overflowing.transport_aborted.is_set()
+        assert pending.send_cancelled.is_set()
+        assert broadcaster.peers == set()
+
+    asyncio.run(exercise_cleanup())

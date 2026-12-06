@@ -140,7 +140,7 @@ def measure_publish_latency(notes=120, seed=3):
         ports.close()
 
 
-def measure_broadcast_latency(messages=120, seed=1, use_wakeup=True):
+def measure_broadcast_latency(messages=120, seed=1, use_wakeup=True, *, poll_interval_s=None):
     """Message appended to the websocket queue -> written to the client socket."""
     from webinterface import WakeableDeque, app_state, broadcast_midi_to_clients, webinterface
 
@@ -198,7 +198,10 @@ def measure_broadcast_latency(messages=120, seed=1, use_wakeup=True):
         result["delivered"] = len(socket.stamps)
         return result
 
-    return asyncio.run(run())
+    if poll_interval_s is None:
+        return asyncio.run(run())
+    with patch("webinterface.BROADCAST_POLL_INTERVAL_S", poll_interval_s):
+        return asyncio.run(run())
 
 
 def measure_change_port_blocking(async_notice=True, delay_scale=0.1):

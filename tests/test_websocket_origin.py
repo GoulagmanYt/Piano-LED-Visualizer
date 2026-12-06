@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from websockets.datastructures import Headers
 
 sys.path.append("./")
 sys.path.append("../")
@@ -52,6 +53,11 @@ def test_the_check_can_be_disabled_for_reverse_proxies(monkeypatch):
     monkeypatch.setenv("PLV_ALLOW_CROSS_SITE", "1")
 
     assert websocket_origin_allowed({"Host": "pi.local", "Origin": "http://evil.example"}) is True
+
+
+def test_ambiguous_origin_headers_are_rejected():
+    headers = Headers([("Host", "pi.local"), ("Origin", "http://pi.local"), ("Origin", "http://other.example")])
+    assert websocket_origin_allowed(headers) is False
 
 
 class _Socket:

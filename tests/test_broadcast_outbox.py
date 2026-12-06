@@ -22,6 +22,17 @@ class TestBroadcastOutbox(unittest.TestCase):
         self.assertEqual(outbox.drain(), ["second", "third"])
         self.assertEqual(outbox.dropped, 1)
 
+    def test_outbox_bounds_bytes_and_keeps_recent_complete_messages(self):
+        outbox = BroadcastOutbox(maxlen=4, max_bytes=8)
+        outbox.append("1234")
+        outbox.append("ééé")
+        outbox.append("123456789")
+        outbox.append("a")
+        self.assertEqual(outbox.drain(), ["ééé", "a"])
+        self.assertEqual(outbox.dropped, 2)
+        outbox.append("12345678")
+        self.assertEqual(outbox.drain(), ["12345678"])
+
     def test_concurrent_producers_do_not_lose_messages_below_capacity(self):
         outbox = BroadcastOutbox(maxlen=1000)
 

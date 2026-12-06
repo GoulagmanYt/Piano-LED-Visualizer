@@ -41,18 +41,14 @@
         }
     };
     
-    function establish_socket_connection(try_count) {
-        // If practice page has a connection, reuse it
-        if (window.practiceWebSocket && window.practiceWebSocket.readyState === WebSocket.OPEN) {
-            console.log("Reusing practice WebSocket connection");
-            window.mainWebSocket = window.practiceWebSocket;
-            return;
-        }
-        
-        // If there's already a connection, don't create a new one
-        if (window.mainWebSocket && window.mainWebSocket.readyState === WebSocket.OPEN) {
-            console.log("WebSocket already connected, reusing");
-            return;
+    let mainSocketRetry = null;
+    let mainSocketLeaving = false;
+
+    function establish_socket_connection(try_count = 0) {
+        clearTimeout(mainSocketRetry);
+        const existing = window.mainWebSocket;
+        if (existing && [WebSocket.OPEN, WebSocket.CONNECTING].includes(existing.readyState)) {
+            return existing;
         }
         
         console.log("Connecting to websocket")
@@ -63,6 +59,7 @@
             socket.send('Connection Established');
         });
         socket.addEventListener('message', function (event) {
+            if (window.mainWebSocket !== socket) return;
             // Define handler functions (can be moved to ui.js and attached to window)
             if (typeof window.handleTimeUpdate !== 'function') {
                  window.handleTimeUpdate = function(timeValue) { 
@@ -155,10 +152,11 @@
             }
         });
         socket.addEventListener('close', function (event) {
+            if (window.mainWebSocket !== socket || mainSocketLeaving) return;
             console.log('Connection closed, reconnecting...');
             window.mainWebSocket = null;
             if (try_count < 10) {
-                setTimeout(establish_socket_connection, 5000, try_count + 1);
+                mainSocketRetry = setTimeout(() => establish_socket_connection(try_count + 1), 5000);
             }
         });
 
@@ -166,15 +164,18 @@
             console.log('WebSocket error:', event);
         });
 
-        window.onbeforeunload = function () {
-            socket.onclose = function () {
-            }; // disable onclose handler first
-            socket.close();
-            window.mainWebSocket = null;
-        };
+        return socket;
     }
 
-    establish_socket_connection(0);
+    window.establish_socket_connection = establish_socket_connection;
+    window.addEventListener('beforeunload', function () {
+        mainSocketLeaving = true;
+        clearTimeout(mainSocketRetry);
+        const socket = window.mainWebSocket;
+        window.mainWebSocket = null;
+        if (socket) socket.close();
+    });
+    establish_socket_connection();
 
 
 </script>

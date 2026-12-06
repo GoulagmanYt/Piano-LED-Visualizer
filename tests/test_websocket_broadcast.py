@@ -11,6 +11,7 @@ sys.path.append("../")
 import webinterface as web_mod
 from lib.broadcast_outbox import BroadcastOutbox
 from webinterface import WakeableDeque, app_state, broadcast_midi_to_clients, webinterface
+from webinterface.midi_broadcast import MidiBroadcaster
 
 
 class FakeSocket:
@@ -140,21 +141,96 @@ def test_stalled_client_does_not_freeze_the_other_clients(monkeypatch):
         queue = _prepare(monkeypatch, [healthy, stalled])
         wake = asyncio.Event()
         queue.attach_wakeup(asyncio.get_running_loop(), wake)
-        task = asyncio.create_task(broadcast_midi_to_clients(wake, send_timeout=0.1))
-        await asyncio.sleep(0.02)
+        task = asyncio.create_task(broadcast_midi_to_clients(wake, send_timeout=1.0))
+        await asyncio.sleep(0)
 
         queue.append("first")
-        assert await _wait_for(lambda: healthy.received == ["first"], timeout=1.0)
-        assert await _wait_for(lambda: stalled not in app_state.websocket_midi_clients, timeout=1.0)
-        assert await _wait_for(lambda: stalled.closed, timeout=1.0)
-
+        assert await _wait_for(lambda: healthy.received == ["first"], timeout=0.25)
         queue.append("second")
-        assert await _wait_for(lambda: healthy.received == ["first", "second"], timeout=1.0)
+        assert await _wait_for(lambda: healthy.received == ["first", "second"], timeout=0.25)
+        assert stalled in app_state.websocket_midi_clients
+        assert not stalled.closed
+        assert await _wait_for(lambda: stalled.closed, timeout=1.5)
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
+
+    asyncio.run(scenario())
+
+
+def test_full_producer_bursts_overflow_only_the_stalled_peer(monkeypatch):
+    class YieldingSocket(FakeSocket):
+        async def send(self, message):
+            await asyncio.sleep(0)
+            await super().send(message)
+
+    async def scenario():
+        healthy, stalled = YieldingSocket(), StalledSocket()
+        queue = _prepare(monkeypatch, [healthy, stalled])
+        wake = asyncio.Event()
+        queue.attach_wakeup(asyncio.get_running_loop(), wake)
+        practice = [f"practice-{i}" for i in range(100)]
+        learning = [f"learning-{i}" for i in range(4096)]
+        for message in practice:
+            queue.append(message)
+        for message in learning:
+            app_state.learning.socket_send.append(message)
+
+        task = asyncio.create_task(broadcast_midi_to_clients(wake, send_timeout=3))
+        try:
+            assert await _wait_for(lambda: len(healthy.received) == len(practice + learning), 2)
+            assert healthy.received == practice + learning
+            assert await _wait_for(lambda: stalled.closed, 1)
+            assert stalled not in app_state.websocket_midi_clients
+
+            replacement = FakeSocket()
+            app_state.websocket_midi_clients.add(replacement)
+            queue.append("fresh")
+            assert await _wait_for(lambda: replacement.received, 1)
+            assert replacement.received == ["fresh"]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_broadcast_snapshot_does_not_send_a_partly_dispatched_batch_to_new_client():
+    async def scenario():
+        existing, incoming = FakeSocket(), FakeSocket()
+        broadcaster = MidiBroadcaster({existing})
+        original_send = existing.send
+
+        async def join_on_first_message(message):
+            await original_send(message)
+            broadcaster.peers.add(incoming)
+
+        existing.send = join_on_first_message
+        try:
+            await broadcaster.publish(["first", "second"], tuple(broadcaster.peers))
+            await broadcaster.publish(["fresh"], tuple(broadcaster.peers))
+            assert existing.received == ["first", "second", "fresh"]
+            assert incoming.received == ["fresh"]
+        finally:
+            await broadcaster.stop()
+
+    asyncio.run(scenario())
+
+
+def test_byte_budget_includes_the_stalled_send_in_flight(monkeypatch):
+    async def scenario():
+        healthy, stalled = FakeSocket(), StalledSocket()
+        broadcaster = MidiBroadcaster({healthy, stalled})
+        monkeypatch.setattr("webinterface.midi_broadcast.MAX_MIDI_BROADCAST_PAYLOAD_BYTES", 8)
+        try:
+            await broadcaster.publish(["ééé", "abc", "next"], tuple(broadcaster.peers))
+            assert healthy.received == ["ééé", "abc", "next"]
+            assert await _wait_for(lambda: stalled.closed, 1)
+            assert broadcaster.peers == {healthy}
+        finally:
+            await broadcaster.stop()
 
     asyncio.run(scenario())
 

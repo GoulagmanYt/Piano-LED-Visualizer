@@ -40,9 +40,13 @@ def test_websocket_broadcast_is_woken_by_appends_not_by_polling():
 
 
 def test_the_benchmark_can_tell_polling_from_wakeup():
-    polled = latency_bench.measure_broadcast_latency(use_wakeup=False)
-    woken = latency_bench.measure_broadcast_latency(use_wakeup=True)
+    # A 10 ms control poll and the producer sleeps can share a timer tick
+    # on Windows, making polling appear to wake as quickly as the callback.
+    polled = latency_bench.measure_broadcast_latency(use_wakeup=False, poll_interval_s=0.05)
+    woken = latency_bench.measure_broadcast_latency(use_wakeup=True, poll_interval_s=0.05)
 
+    assert polled["delivered"] == polled["sent"]
+    assert woken["delivered"] == woken["sent"]
     assert polled["mean_ms"] > 2 * woken["mean_ms"], (polled, woken)
 
 

@@ -1,3 +1,4 @@
+import math
 import subprocess
 import threading
 import time
@@ -44,6 +45,64 @@ IGNORED_RTP_MESSAGE_TYPES = frozenset(
         "tune_request",
     }
 )
+
+WEBSOCKET_MIDI_MAX_TEXT_LENGTH = 4096
+
+
+class _WebSocketMidiInputError(ValueError):
+    """Validation failure with a fixed reason safe for diagnostics."""
+
+
+def _parse_websocket_midi_message(text: str) -> mido.Message:
+    if not isinstance(text, str):
+        raise _WebSocketMidiInputError("invalid input type")
+    if len(text) > WEBSOCKET_MIDI_MAX_TEXT_LENGTH:
+        raise _WebSocketMidiInputError("input too long")
+
+    parts = text.removeprefix("midi_event").split()
+    if not parts or parts[0] not in ("note_on", "note_off", "control_change"):
+        raise _WebSocketMidiInputError("unsupported message type")
+
+    msg_type, *tokens = parts
+    # The wire format allows omitted fields and unrelated extension tokens.
+    fields: dict[str, int | float] = {
+        "channel": 0, "note": 0, "velocity": 0, "control": 0, "value": 0, "time": 0,
+    }
+    for token in tokens:
+        key, _, raw_value = token.partition("=")
+        if key == "controller":
+            key = "control"
+        if key not in fields:
+            continue
+
+        try:
+            if key == "time":
+                value = float(raw_value)
+                if not math.isfinite(value):
+                    raise ValueError
+            else:
+                value = int(raw_value)
+                if not 0 <= value <= (15 if key == "channel" else 127):
+                    raise ValueError
+        except ValueError:
+            raise _WebSocketMidiInputError("invalid field") from None
+        fields[key] = value
+
+    if msg_type == "control_change":
+        return mido.Message(
+            msg_type,
+            channel=fields["channel"],
+            time=fields["time"],
+            control=fields["control"],
+            value=fields["value"],
+        )
+    return mido.Message(
+        msg_type,
+        channel=fields["channel"],
+        time=fields["time"],
+        note=fields["note"],
+        velocity=fields["velocity"],
+    )
 
 
 def _get_cached_input_names():
@@ -99,6 +158,7 @@ class MidiPorts:
         self._teardown = MidiTeardown(self._cleanup_ports, name='midi-ports-cleanup')
         self.usersettings = usersettings
         self.runtime_diagnostics = RuntimeDiagnostics()
+        self._websocket_midi_logged_rejections = set()
 
         # midi queues contain tuples (midi_msg, timestamp)
         self.queues = MidiQueues()
@@ -1490,79 +1550,38 @@ class MidiPorts:
             diagnostics.record_duration("midi_callback", time.perf_counter() - callback_started)
             self.refresh_queue_diagnostics(now_perf=ts)
 
-    def add_websocket_midi_message(self, msg_string):
-        """
-        Parse a MIDI message string from websocket and add to websocket_midi_queue.
-        """
+    def add_websocket_midi_message(self, msg_string: str) -> bool:
+        """Validate MIDI text before queuing it for rendering and forwarding."""
+        started = time.perf_counter()
+        diagnostics = self._ensure_runtime_diagnostics()
         try:
-            if msg_string.startswith("midi_event"):
-                msg_string = msg_string[10:]
+            msg = _parse_websocket_midi_message(msg_string)
+        except _WebSocketMidiInputError as error:
+            diagnostics.increment_counter("websocket_midi_rejected")
+            reason = str(error)
+            # Keep logging work bounded even when a client repeats a bad message.
+            if reason not in self._websocket_midi_logged_rejections:
+                self._websocket_midi_logged_rejections.add(reason)
+                logger.warning("Rejected WebSocket MIDI input (%s)", reason)
+            return False
 
-            parts = msg_string.strip().split()
-            if not parts:
-                return
-
-            msg_type = parts[0]
-            if msg_type not in ("note_on", "note_off", "control_change"):
-                logger.debug(f"Unsupported MIDI message type from websocket: {msg_type}")
-                return
-
-            channel = 0
-            note = 0
-            velocity = 0
-            control = 0
-            control_value = 0
-            time_val = 0
-
-            for part in parts[1:]:
-                if "=" not in part:
-                    continue
-                key, raw_value = part.split("=", 1)
-                try:
-                    if key == "channel":
-                        channel = int(raw_value)
-                    elif key == "note":
-                        note = int(raw_value)
-                    elif key == "velocity":
-                        velocity = int(raw_value)
-                    elif key in ("control", "controller"):
-                        control = int(raw_value)
-                    elif key == "value":
-                        control_value = int(raw_value)
-                    elif key == "time":
-                        time_val = float(raw_value)
-                except ValueError:
-                    logger.warning(f"Invalid value in websocket MIDI message: {part}")
-
-            if msg_type == "control_change":
-                msg = mido.Message(
-                    msg_type,
-                    channel=channel,
-                    control=control,
-                    value=control_value,
-                    time=time_val,
-                )
-            else:
-                msg = mido.Message(msg_type, channel=channel, note=note, velocity=velocity, time=time_val)
-            ts = time.perf_counter()
-            self.last_activity = time.time()
-            if hasattr(self, "queues"):
-                self.queues.enqueue_websocket(msg, timestamp=ts)
-                self._sync_queue_drop_counters()
-            else:
-                self._queue_with_policy(
-                    self.websocket_midi_queue,
-                    (msg, ts),
-                    "websocket_input",
-                    reserve_slots=self.queue_reserved_noteoff_slots,
-                )
-            self.enqueue_rtp_message(msg, msg_timestamp=ts, source="forward")
-            diagnostics = self._ensure_runtime_diagnostics()
-            diagnostics.increment_counter("websocket_midi_messages")
-            diagnostics.record_duration("websocket_midi_parse", time.perf_counter() - ts)
-            self.refresh_queue_diagnostics(now_perf=ts)
-        except Exception as e:
-            logger.warning(f"Error parsing websocket MIDI message: {msg_string}, error: {e}")
+        ts = time.perf_counter()
+        self.last_activity = time.time()
+        if hasattr(self, "queues"):
+            self.queues.enqueue_websocket(msg, timestamp=ts)
+            self._sync_queue_drop_counters()
+        else:
+            self._queue_with_policy(
+                self.websocket_midi_queue,
+                (msg, ts),
+                "websocket_input",
+                reserve_slots=self.queue_reserved_noteoff_slots,
+            )
+        self.enqueue_rtp_message(msg, msg_timestamp=ts, source="websocket")
+        diagnostics.increment_counter("websocket_midi_messages")
+        diagnostics.record_duration("websocket_midi_parse", ts - started)
+        self.refresh_queue_diagnostics(now_perf=ts)
+        return True
 
     def clear_websocket_midi_queue(self):
         """Clear the websocket MIDI queue."""

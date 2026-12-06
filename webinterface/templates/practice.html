@@ -22,6 +22,8 @@
         'use strict';
 
         let practiceWebSocket = null;
+        let stopPracticeRelay = null;
+        let practiceReconnectTimeout = null;
         let practiceToolUrl = '';
         let iframeOrigin = '';
         let practiceCleanedUp = false;
@@ -106,6 +108,8 @@
 
         // Load the iframe
         function loadIframe() {
+            if (practiceCleanedUp) return;
+
             const iframe = document.getElementById('pianoVisualizerIframe');
             const loadingDiv = document.getElementById('practice-loading');
 
@@ -206,6 +210,8 @@
 
         // Initialize practice page
         function initializePractice() {
+            if (practiceCleanedUp) return;
+
             console.log('Initializing Practice tab');
             console.log('Document ready state:', document.readyState);
             console.log('Iframe element exists:', !!document.getElementById('pianoVisualizerIframe'));
@@ -235,6 +241,8 @@
         }
 
         function startInitialization() {
+            if (practiceCleanedUp) return;
+
             console.log('Starting initialization...');
 
             // Verify elements exist
@@ -286,94 +294,103 @@
 
         // Connect to websocket for MIDI communication
         function connectPracticeWebSocket() {
-            // Reuse existing WebSocket connection if available
-            if (window.mainWebSocket && window.mainWebSocket.readyState === WebSocket.OPEN) {
-                console.log('Reusing existing main WebSocket connection for practice');
-                practiceWebSocket = window.mainWebSocket;
-                // Add our message handler to the existing connection
-                setupPracticeWebSocketHandlers();
-                return;
-            }
-
-            // If practice WebSocket already exists and is open, reuse it
-            if (practiceWebSocket && practiceWebSocket.readyState === WebSocket.OPEN) {
-                console.log('Practice WebSocket already connected');
-                return;
-            }
-
-            const hostname = window.location.hostname;
-            const wsUrl = 'ws://' + hostname + ':8765/learning';
+            if (practiceCleanedUp || practiceWebSocket) return;
 
             try {
-                practiceWebSocket = new WebSocket(wsUrl);
-                // Store globally so main page can reuse it
-                window.practiceWebSocket = practiceWebSocket;
-                window.mainWebSocket = practiceWebSocket;
-
-                setupPracticeWebSocketHandlers();
+                let socket = window.mainWebSocket;
+                if (!socket || ![WebSocket.OPEN, WebSocket.CONNECTING].includes(socket.readyState)) {
+                    socket = typeof window.establish_socket_connection === 'function'
+                        ? window.establish_socket_connection()
+                        : new WebSocket('ws://' + window.location.hostname + ':8765/learning');
+                }
+                practiceWebSocket = socket;
+                window.practiceWebSocket = socket;
+                window.mainWebSocket = socket;
+                setupPracticeWebSocketHandlers(socket);
             } catch (error) {
                 console.error('Error connecting Practice WebSocket:', error);
             }
         }
 
-        // Set up message handlers for practice WebSocket
-        function setupPracticeWebSocketHandlers() {
-            if (!practiceWebSocket) return;
+        function setupPracticeWebSocketHandlers(socket) {
+            const iframe = document.getElementById('pianoVisualizerIframe');
+            const pendingNoteReleases = new Set();
+            let midiTarget = null;
 
-            // Use a flag to track if we've already set up handlers
-            if (practiceWebSocket._practiceHandlersSetup) {
-                console.log('Practice WebSocket handlers already setup');
-                return;
+            function sendMidiMessage(target, data) {
+                target.postMessage({ type: 'midi_message', data: data }, iframeOrigin);
             }
 
-            practiceWebSocket.addEventListener('open', function (event) {
-                console.log('Practice WebSocket connected');
-            });
-
-            practiceWebSocket.addEventListener('message', function (event) {
-                console.log('Practice WebSocket received message:', event.data);
-                // Forward MIDI messages from websocket to iframe
-                // Format: "midi_eventnote_on channel=0 note=60 velocity=127 time=0"
-                if (typeof event.data === 'string' && event.data.startsWith('midi_event')) {
-                    const iframe = document.getElementById('pianoVisualizerIframe');
-                    if (iframe && iframe.contentWindow && iframeOrigin) {
-                        if (isDebugMode()) {
-                            console.log('Forwarding MIDI message to iframe:', event.data, 'to origin:', iframeOrigin);
-                        }
-                        // Send to iframe in the format expected by Piano Visualizer
-                        iframe.contentWindow.postMessage({
-                            type: 'midi_message',
-                            data: event.data
-                        }, iframeOrigin);
-                    } else {
-                        console.warn('Cannot forward message - iframe check:', {
-                            iframe: !!iframe,
-                            contentWindow: iframe ? !!iframe.contentWindow : false,
-                            iframeOrigin: iframeOrigin
-                        });
+            const handlers = {
+                open() {
+                    console.log('Practice WebSocket connected');
+                },
+                message(event) {
+                    if (stopPracticeRelay !== stopRelay ||
+                        typeof event.data !== 'string' || !event.data.startsWith('midi_event')) {
+                        return;
                     }
-                } else {
-                    console.log('Message not a MIDI event (does not start with "midi_event"):', typeof event.data, event.data ? event.data.substring(0, 50) : 'null');
-                    // Let other handlers process non-MIDI messages
+
+                    const target = iframe && iframe.contentWindow;
+                    if (!target || !iframeOrigin) return;
+
+                    if (isDebugMode()) {
+                        console.log('Forwarding MIDI message to iframe:', event.data, 'to origin:', iframeOrigin);
+                    }
+                    sendMidiMessage(target, event.data);
+
+                    const fields = /^midi_eventnote_(on|off) channel=(\d+) note=(\d+) velocity=(\d+)(?:\s|$)/.exec(event.data);
+                    if (!fields) return;
+
+                    midiTarget = target;
+                    const [, action, channel, note, velocity] = fields;
+                    const release = `midi_eventnote_off channel=${channel} note=${note} velocity=0 time=0`;
+                    if (action === 'on' && Number(velocity) > 0) {
+                        pendingNoteReleases.add(release);
+                    } else {
+                        pendingNoteReleases.delete(release);
+                    }
+                },
+                error(event) {
+                    console.error('Practice WebSocket error:', event);
+                },
+                close() {
+                    if (stopPracticeRelay !== stopRelay) return;
+
+                    console.log('Practice WebSocket closed, attempting reconnect...');
+                    stopRelay();
+                    if (window.practiceWebSocket === socket) {
+                        window.practiceWebSocket = null;
+                    }
+                    if (window.mainWebSocket === socket) {
+                        window.mainWebSocket = null;
+                    }
+                    // Keep the closed socket's identity until its retry runs.
+                    practiceReconnectTimeout = setTimeout(function () {
+                        if (practiceWebSocket === socket) {
+                            practiceReconnectTimeout = null;
+                            practiceWebSocket = null;
+                            connectPracticeWebSocket();
+                        }
+                    }, 3000);
                 }
-            });
+            };
 
-            practiceWebSocket.addEventListener('error', function (event) {
-                console.error('Practice WebSocket error:', event);
-            });
-
-            practiceWebSocket.addEventListener('close', function (event) {
-                console.log('Practice WebSocket closed, attempting reconnect...');
-                practiceWebSocket._practiceHandlersSetup = false;
-                window.practiceWebSocket = null;
-                if (window.mainWebSocket === practiceWebSocket) {
-                    window.mainWebSocket = null;
+            function stopRelay() {
+                stopPracticeRelay = null;
+                for (const [event, handler] of Object.entries(handlers)) {
+                    socket.removeEventListener(event, handler);
                 }
-                // Attempt to reconnect after a delay
-                setTimeout(connectPracticeWebSocket, 3000);
-            });
+                for (const release of pendingNoteReleases) {
+                    sendMidiMessage(midiTarget, release);
+                }
+                pendingNoteReleases.clear();
+            }
 
-            practiceWebSocket._practiceHandlersSetup = true;
+            stopPracticeRelay = stopRelay;
+            for (const [event, handler] of Object.entries(handlers)) {
+                socket.addEventListener(event, handler);
+            }
         }
 
         // Send fullscreen state update to iframe
@@ -611,6 +628,8 @@
             }
             practiceCleanedUp = true;
             console.log('Cleaning up Practice tab');
+            clearTimeout(practiceReconnectTimeout);
+            if (stopPracticeRelay) stopPracticeRelay();
             runCleanupCallbacks();
             if (window.__pianoLedPracticeCleanup === cleanupPractice) {
                 window.__pianoLedPracticeCleanup = null;
@@ -635,20 +654,14 @@
                 console.error('Error clearing websocket MIDI queue:', error);
             });
 
-            // Don't close websocket if main page is using it
-            // Only close if we're the only user
-            if (practiceWebSocket && (!window.mainWebSocket || window.mainWebSocket === practiceWebSocket)) {
-                // Check if we should keep it open for main page
-                if (window.mainWebSocket === practiceWebSocket) {
-                    // Main page might need it, so don't close, just remove our reference
-                    practiceWebSocket = null;
-                    // Don't set window.mainWebSocket to null as main page might need it
-                } else {
-                    practiceWebSocket.close();
-                    practiceWebSocket = null;
-                }
-            } else {
-                practiceWebSocket = null;
+            const socket = practiceWebSocket;
+            practiceWebSocket = null;
+            if (window.practiceWebSocket === socket) {
+                window.practiceWebSocket = null;
+            }
+            // Leave the connection open while the main page uses it.
+            if (socket && !window.mainWebSocket) {
+                socket.close();
             }
 
             // Wait 500ms before cleaning LED strip to remove any stuck LEDs

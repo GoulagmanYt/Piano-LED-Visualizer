@@ -29,6 +29,25 @@ class TestMidiQueues(unittest.TestCase):
         self.assertEqual(queues.drain_live_for_visualizer(), [])
         self.assertEqual(queues.drain_live_for_learning(), [])
 
+    def test_websocket_ingress_reserves_room_for_releases_and_controls(self):
+        queues = MidiQueues(websocket_maxlen=6)
+        note = FakeMidiMessage(note=60)
+        release = FakeMidiMessage("note_on", note=60, velocity=0)
+        pedal = FakeMidiMessage("control_change")
+        for _ in range(4):
+            assert queues.enqueue_websocket(note)
+            assert queues.enqueue_live_forward(note, source="websocket")
+        assert not queues.enqueue_websocket(note)
+        assert not queues.enqueue_live_forward(note, source="websocket")
+        for critical in (release, pedal):
+            assert queues.enqueue_websocket(critical)
+            assert queues.enqueue_live_forward(critical, source="websocket")
+        assert not queues.enqueue_websocket(release)
+        assert not queues.enqueue_live_forward(release, source="websocket")
+        assert queues.enqueue_live_forward(note, source="usb")
+        assert [msg for msg, _ in queues.drain_websocket()] == [note] * 4 + [release, pedal]
+        assert [msg for msg, _, _ in queues.live_forward_queue] == [note] * 4 + [release, pedal, note]
+
     def test_live_critical_queues_do_not_drop_when_capacity_hint_is_small(self):
         queues = MidiQueues(live_maxlen=4, reserved_noteoff_slots=1)
 

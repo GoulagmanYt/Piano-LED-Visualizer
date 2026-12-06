@@ -4,10 +4,12 @@ import os
 import threading
 from urllib.parse import urlsplit
 import websockets
+from websockets.asyncio.server import ServerConnection
 from lib.functions import get_ip_address
 import json
 from collections import deque
 from lib.log_setup import logger
+from webinterface.midi_broadcast import MidiBroadcaster, WEBSOCKET_SEND_TIMEOUT_S, close_socket
 
 UPLOAD_FOLDER = 'Songs/'
 
@@ -19,7 +21,10 @@ webinterface.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 webinterface.config['MAX_CONTENT_LENGTH'] = 32 * 1000 * 1000
 webinterface.json.sort_keys = False
 
-WEBSOCKET_SEND_TIMEOUT_S = 2.0  # a client that cannot take a batch within this delay is dropped
+MAX_WEBSOCKET_CLIENTS = 8
+MAX_WEBSOCKET_TRANSPORTS = 16
+MAX_WEBSOCKET_FRAME_BYTES = 8192
+WEBSOCKET_MESSAGES_PER_SECOND = 256
 BROADCAST_POLL_INTERVAL_S = 0.01  # fallback poll, still needed for the learning outbox
 
 
@@ -33,18 +38,15 @@ class WakeableDeque(deque):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._wake_loop = None
-        self._wake_event = None
+        self._wake_target = None
         self._wake_pending = False
 
     def attach_wakeup(self, loop, event):
         self._wake_pending = False
-        self._wake_event = event
-        self._wake_loop = loop
+        self._wake_target = (loop, event)
 
     def detach_wakeup(self):
-        self._wake_loop = None
-        self._wake_event = None
+        self._wake_target = None
         self._wake_pending = False
 
     def consume_wakeup(self):
@@ -53,12 +55,13 @@ class WakeableDeque(deque):
 
     def append(self, item):
         super().append(item)
-        loop = self._wake_loop
-        if loop is None or self._wake_pending:
+        target = self._wake_target
+        if target is None or self._wake_pending:
             return
+        loop, event = target
         self._wake_pending = True
         try:
-            loop.call_soon_threadsafe(self._wake_event.set)
+            loop.call_soon_threadsafe(event.set)
         except RuntimeError:  # loop already closed (shutdown)
             self._wake_pending = False
 
@@ -97,20 +100,22 @@ app_state = AppState()
 
 
 def websocket_origin_allowed(headers):
-    """Browsers always send Origin on a WebSocket handshake; refuse other sites.
-
-    Any web page can open ws://<pi>:8765, which would let it inject MIDI notes
-    and read the live feed. Clients that send no Origin (scripts, native apps)
-    are unaffected. PLV_ALLOW_CROSS_SITE=1 disables the check.
-    """
+    """Match browser hostnames across ports. Native clients may omit Origin."""
     if os.environ.get("PLV_ALLOW_CROSS_SITE") == "1":
         return True
-    origin = headers.get("Origin")
-    if not origin:
-        return True
-    origin_host = urlsplit(origin).hostname
-    request_host = urlsplit("//" + headers.get("Host", "")).hostname
-    return origin_host is not None and origin_host == request_host
+    try:
+        origin = headers.get("Origin")
+        if origin is None:
+            return True
+        origin_url = urlsplit(origin)
+        request_url = urlsplit("//" + headers.get("Host", ""))
+        return (
+            origin_url.scheme in ("http", "https")
+            and origin_url.hostname is not None
+            and origin_url.hostname == request_url.hostname
+        )
+    except (LookupError, ValueError):
+        return False
 
 
 async def reject_foreign_origin(websocket):
@@ -121,85 +126,99 @@ async def reject_foreign_origin(websocket):
         headers = getattr(websocket, "request_headers", None)
     if headers is None or websocket_origin_allowed(headers):
         return False
-    logger.warning("Refused websocket connection from origin %s", headers.get("Origin"))
-    try:
-        await websocket.close(code=1008, reason="origin not allowed")
-    except Exception:
-        pass
+    logger.warning("Refused WebSocket connection from a foreign or invalid origin")
+    await close_socket(websocket, code=1008, reason="origin not allowed")
     return True
 
 
-_closing_tasks = set()
+def _learning_outbox():
+    return getattr(app_state.learning, "socket_send", None)
 
 
-async def _close_quietly(websocket):
-    try:
-        await asyncio.wait_for(websocket.close(), timeout=WEBSOCKET_SEND_TIMEOUT_S)
-    except Exception:
-        pass
+def _drain_broadcast_messages(queue):
+    messages = []
+    if app_state.practice_active:
+        for _ in range(len(queue)):
+            messages.append(queue.popleft())
+
+    learning = _learning_outbox()
+    if learning is not None:
+        if hasattr(learning, "drain"):
+            messages.extend(learning.drain())
+        elif learning:
+            messages.extend(learning[:])
+            del learning[:]
+    return messages
 
 
-async def broadcast_midi_to_clients(wake_event=None, send_timeout=WEBSOCKET_SEND_TIMEOUT_S):
-    """Background task to broadcast MIDI messages to all connected clients."""
-    logger.info("Starting MIDI broadcast task")
+class _IncomingBudget:
+    def __init__(self):
+        self.clock = asyncio.get_running_loop().time
+        self.last = self.clock()
+        self.tokens = WEBSOCKET_MESSAGES_PER_SECOND
 
-    async def send_batch(websocket, messages):
-        async def send_all():
-            for message in messages:
-                await websocket.send(str(message))
+    def allow_message(self):
+        now = self.clock()
+        self.tokens = min(
+            WEBSOCKET_MESSAGES_PER_SECOND,
+            self.tokens + (now - self.last) * WEBSOCKET_MESSAGES_PER_SECOND,
+        )
+        self.last = now
+        if self.tokens < 1:
+            return False
+        self.tokens -= 1
+        return True
 
-        # One stalled client must not freeze the broadcast for everybody else.
-        await asyncio.wait_for(send_all(), timeout=send_timeout)
 
-    while True:
+def _midi_text(message):
+    # MidiPorts imports webinterface lazily; use the parser's text bound.
+    from lib.midiports import WEBSOCKET_MIDI_MAX_TEXT_LENGTH
+
+    if not isinstance(message, str):
+        return None
+    if message.lstrip().startswith("{"):
         try:
+            wrapper = json.loads(message)
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(wrapper, dict) or wrapper.get("type") != "midi_message":
+            return None
+        message = wrapper.get("data")
+    elif not message.startswith("midi_event"):
+        parts = message.split(maxsplit=1)
+        if not parts or parts[0] not in ("note_on", "note_off", "control_change"):
+            return None
+    if isinstance(message, str) and 0 < len(message) <= WEBSOCKET_MIDI_MAX_TEXT_LENGTH:
+        return message
+    return None
+
+
+async def broadcast_midi_to_clients(
+    wake_event=None, send_timeout=WEBSOCKET_SEND_TIMEOUT_S, *, broadcaster=None
+):
+    """Dispatch producer batches and leave network sends to connection writers."""
+    broadcaster = broadcaster or MidiBroadcaster(app_state.websocket_midi_clients, send_timeout)
+    try:
+        while True:
             queue = webinterface.websocket_midi_send
-            if wake_event is not None:
+            if wake_event is None:
+                await asyncio.sleep(BROADCAST_POLL_INTERVAL_S)
+            else:
                 try:
-                    await asyncio.wait_for(wake_event.wait(), timeout=BROADCAST_POLL_INTERVAL_S)
-                except asyncio.TimeoutError:
+                    async with asyncio.timeout(BROADCAST_POLL_INTERVAL_S):
+                        await wake_event.wait()
+                except TimeoutError:
                     pass
                 wake_event.clear()
                 consume = getattr(queue, "consume_wakeup", None)
                 if consume is not None:
                     consume()
-            else:
-                await asyncio.sleep(BROADCAST_POLL_INTERVAL_S)
 
-            clients = list(app_state.websocket_midi_clients)
-            if clients:
-                messages = []
-                if app_state.practice_active:
-                    while queue:
-                        messages.append(queue.popleft())
-
-                learning = getattr(app_state, "learning", None)
-                learning_outbox = getattr(learning, "socket_send", None)
-                if learning_outbox is not None:
-                    if hasattr(learning_outbox, "drain"):
-                        messages.extend(learning_outbox.drain())
-                    elif learning_outbox:
-                        messages.extend(learning_outbox[:])
-                        del learning_outbox[:]
-
-                if messages:
-                    results = await asyncio.gather(
-                        *(send_batch(ws, messages) for ws in clients),
-                        return_exceptions=True,
-                    )
-                    for ws, result in zip(clients, results):
-                        if isinstance(result, BaseException):
-                            app_state.websocket_midi_clients.discard(ws)
-                            if isinstance(result, asyncio.TimeoutError):
-                                logger.warning("Dropping websocket MIDI client that stopped receiving")
-                                task = asyncio.ensure_future(_close_quietly(ws))
-                                _closing_tasks.add(task)
-                                task.add_done_callback(_closing_tasks.discard)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error(f"Error in MIDI broadcast task: {e}")
-            await asyncio.sleep(1)
+            peers = tuple(broadcaster.peers)
+            if peers:
+                await broadcaster.publish(_drain_broadcast_messages(queue), peers)
+    finally:
+        await broadcaster.stop()
 
 
 def start_server(loop):
@@ -208,44 +227,55 @@ def start_server(loop):
         loop.close()
         return
 
+    broadcaster = MidiBroadcaster(app_state.websocket_midi_clients)
+    active_connections = set()
+    transports = set()
+
+    class LimitedConnection(ServerConnection):
+        def connection_made(self, transport):
+            # Include handshakes and closing connections in the TCP limit.
+            if len(transports) >= MAX_WEBSOCKET_TRANSPORTS:
+                transport.abort()
+                return
+            transports.add(self)
+            super().connection_made(transport)
+
+        def connection_lost(self, exc):
+            if self in transports:
+                transports.remove(self)
+                super().connection_lost(exc)
+
     async def learning(websocket):
+        if not broadcaster.peers:
+            # A new subscriber starts with live messages, not an old session.
+            if app_state.practice_active:
+                webinterface.websocket_midi_send.clear()
+            outbox = _learning_outbox()
+            if outbox is not None:
+                outbox.clear()
+        broadcaster.peers.add(websocket)
+        budget = _IncomingBudget()
+        reported_invalid = False
         try:
-            app_state.websocket_midi_clients.add(websocket)
-            logger.info(f"WebSocket MIDI client connected. Active clients: {len(app_state.websocket_midi_clients)}")
-            
-            async def receive_messages():
-                """Receive incoming MIDI messages from client."""
-                try:
-                    async for message in websocket:
-                        try:
-                            # Check if it's a MIDI message string
-                            if isinstance(message, str) and message.startswith("midi_event"):
-                                # Forward to midiports for processing
-                                if app_state.midiports:
-                                    app_state.midiports.add_websocket_midi_message(message)
-                            # Could also handle JSON format: {"type": "midi_message", "data": "..."}
-                            elif isinstance(message, str):
-                                try:
-                                    data = json.loads(message)
-                                    if data.get("type") == "midi_message" and "data" in data:
-                                        if app_state.midiports:
-                                            app_state.midiports.add_websocket_midi_message(data["data"])
-                                except (json.JSONDecodeError, KeyError):
-                                    # Not a JSON MIDI message, ignore
-                                    pass
-                        except Exception as e:
-                            logger.warning(f"Error processing websocket MIDI message: {e}")
-                except websockets.exceptions.ConnectionClosed:
-                    pass
-                except Exception as e:
-                    logger.warning(f"Error receiving websocket message: {e}")
-            
-            await receive_messages()
-        except Exception as e:
-            logger.warning(f"WebSocket learning handler error: {e}")
+            async for message in websocket:
+                if websocket not in broadcaster.peers:
+                    return
+                if not budget.allow_message():
+                    await close_socket(websocket, code=1008, reason="message rate exceeded")
+                    return
+                if message == "Connection Established":
+                    continue
+                text = _midi_text(message)
+                if text is not None and app_state.midiports is not None:
+                    app_state.midiports.add_websocket_midi_message(text)
+                elif text is None and not reported_invalid:
+                    reported_invalid = True
+                    logger.warning("Rejected WebSocket MIDI message with invalid framing")
+                await asyncio.sleep(0)
+        except websockets.exceptions.ConnectionClosed:
+            pass
         finally:
-            app_state.websocket_midi_clients.discard(websocket)
-            logger.info(f"WebSocket MIDI client disconnected. Active clients: {len(app_state.websocket_midi_clients)}")
+            await broadcaster.disconnect(websocket)
 
     def is_connection_closed(ws):
         if hasattr(ws, "closed"):
@@ -256,115 +286,90 @@ def start_server(loop):
         return False
 
     async def ledemu_recv(websocket):
+        budget = _IncomingBudget()
         async for message in websocket:
-            try:
-                if isinstance(message, str):
-                    msg = json.loads(message)
-                else:
-                    msg = {}
-                cmd = msg.get("cmd") if isinstance(msg, dict) else None
-                if cmd == "pause":
-                    app_state.ledemu_pause = True
-                elif cmd == "resume":
-                    app_state.ledemu_pause = False
-            except (websockets.exceptions.ConnectionClosed, websockets.exceptions.WebSocketException):
-                break
-            except Exception as e:
-                logger.warning(f"LED emulator receive error: {e}")
+            if not budget.allow_message():
+                await close_socket(websocket, code=1008, reason="message rate exceeded")
                 return
+            try:
+                msg = json.loads(message) if isinstance(message, str) else None
+            except (ValueError, RecursionError):
+                msg = None
+            cmd = msg.get("cmd") if isinstance(msg, dict) else None
+            if cmd == "pause":
+                app_state.ledemu_pause = True
+            elif cmd == "resume":
+                app_state.ledemu_pause = False
+            await asyncio.sleep(0)
 
     async def ledemu(websocket):
+        app_state.ledemu_clients.add(websocket)
         try:
-            app_state.ledemu_clients.add(websocket)
-            logger.info(f"LED emulator client connected. Active clients: {len(app_state.ledemu_clients)}")
-
-            await websocket.send(json.dumps({"settings":
-                                                 {"gamma": app_state.ledstrip.led_gamma,
-                                                  "reverse": app_state.ledstrip.reverse}}))
+            ledstrip = app_state.ledstrip
+            settings = {"gamma": ledstrip.led_gamma, "reverse": ledstrip.reverse}
+            async with asyncio.timeout(WEBSOCKET_SEND_TIMEOUT_S):
+                await websocket.send(json.dumps({"settings": settings}))
 
             previous_leds = None
-            while not is_connection_closed(websocket) and websocket in app_state.ledemu_clients:  # Check both conditions
-                try:
-                    ledstrip = app_state.ledstrip
-                    await asyncio.sleep(1 / ledstrip.WEBEMU_FPS)
-
-                    if app_state.ledemu_pause:
-                        continue
-
-                    # Check connection is still open before sending
-                    if is_connection_closed(websocket):
-                        break
-
-                    current_leds = ledstrip.strip.getPixels()
-                    if previous_leds != current_leds:  # Only send if LED state has changed
-                        try:
-                            await websocket.send(json.dumps({"leds": current_leds}))
-                            previous_leds = list(current_leds)  # Create a copy of the list
-                        except websockets.exceptions.ConnectionClosed:
-                            break
-
-                except websockets.exceptions.ConnectionClosed:
-                    break
-                except websockets.exceptions.WebSocketException:
-                    break
-                except Exception as e:
-                    logger.warning(f"LED emulator error: {str(e)}")
-                    break
+            while not is_connection_closed(websocket):
+                await asyncio.sleep(1 / ledstrip.WEBEMU_FPS)
+                if app_state.ledemu_pause or is_connection_closed(websocket):
+                    continue
+                current_leds = ledstrip.strip.getPixels()
+                if previous_leds != current_leds:
+                    async with asyncio.timeout(WEBSOCKET_SEND_TIMEOUT_S):
+                        await websocket.send(json.dumps({"leds": current_leds}))
+                    previous_leds = list(current_leds)
         finally:
-            if websocket in app_state.ledemu_clients:
-                app_state.ledemu_clients.remove(websocket)
-                logger.info(f"LED emulator client disconnected. Active clients: {len(app_state.ledemu_clients)}")
-            try:
-                await websocket.close()
-            except:
-                pass
+            app_state.ledemu_clients.discard(websocket)
 
     async def handler(websocket):
+        if await reject_foreign_origin(websocket):
+            return
+        if len(active_connections) >= MAX_WEBSOCKET_CLIENTS:
+            await close_socket(websocket, code=1013, reason="server busy")
+            return
+        active_connections.add(websocket)
         try:
-            if await reject_foreign_origin(websocket):
-                return
-            # Support both newer (websocket.request.path) and older (websocket.path) versions
-            try:
-                path = websocket.request.path
-            except AttributeError:
-                path = websocket.path
-            
+            request = getattr(websocket, "request", None)
+            path = request.path if request is not None else websocket.path
             if path == "/learning":
                 await learning(websocket)
             elif path == "/ledemu":
-                await asyncio.gather(ledemu(websocket), ledemu_recv(websocket))
-            else:
-                # No handler for this path; close the connection.
-                return
-        except Exception as e:
-            logger.warning(f"WebSocket handler error: {str(e)}")
+                tasks = [asyncio.create_task(ledemu(websocket)), asyncio.create_task(ledemu_recv(websocket))]
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except (websockets.exceptions.ConnectionClosed, TimeoutError):
+            pass
+        except Exception:
+            logger.exception("Unexpected WebSocket handler error")
         finally:
-            if websocket in app_state.ledemu_clients:
-                app_state.ledemu_clients.remove(websocket)
-                logger.info(
-                    f"LED emulator client disconnected (handler cleanup). Active clients: {len(app_state.ledemu_clients)}")
+            active_connections.discard(websocket)
 
     async def main():
-        # Initialize the global broadcast task, woken as soon as MIDI is queued
         wake_event = asyncio.Event()
         webinterface.websocket_midi_send.attach_wakeup(loop, wake_event)
-        broadcast_task = asyncio.create_task(broadcast_midi_to_clients(wake_event))
-        
-        listen_ip = app_state.usersettings.get_setting_value("web_listen_ip")
+        listen_ip = app_state.usersettings.get_setting_value("web_listen_ip") or "0.0.0.0"
+        show_ip = str(get_ip_address()) if listen_ip == "0.0.0.0" else listen_ip
+        logger.info("WebSocket listening on: %s:8765", show_ip)
 
-        if listen_ip and listen_ip != "0.0.0.0":
-            show_ip = listen_ip
-        else:
-            show_ip = str(get_ip_address())
-            listen_ip = "0.0.0.0"
-
-        logger.info("WebSocket listening on: " + show_ip + ":8765")
-        try:
-            async with websockets.serve(handler, listen_ip, 8765):
+        async with websockets.serve(
+            handler, listen_ip, 8765, max_size=MAX_WEBSOCKET_FRAME_BYTES,
+            max_queue=16, write_limit=32768, backlog=16, open_timeout=5,
+            close_timeout=WEBSOCKET_SEND_TIMEOUT_S, create_connection=LimitedConnection,
+        ):
+            broadcast_task = asyncio.create_task(broadcast_midi_to_clients(wake_event, broadcaster=broadcaster))
+            try:
                 await asyncio.Future()
-        finally:
-            broadcast_task.cancel()
-            await asyncio.gather(broadcast_task, return_exceptions=True)
+            finally:
+                broadcast_task.cancel()
+                await asyncio.gather(broadcast_task, return_exceptions=True)
 
     asyncio.set_event_loop(loop)
     task = loop.create_task(main())
