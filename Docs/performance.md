@@ -16,11 +16,15 @@ bulk/fade setting, separate observer controls and isolated notes. The
 [measurement index](measurements/README.md) records version coverage and chart
 provenance. Earlier reports and the October Wi-Fi chart remain dated results.
 
-The [current network acquisition at d119af1](measurements/rtp_latency_d119af1.md)
+The [historical network acquisition at d119af1](measurements/rtp_latency_d119af1.md)
 adds three pairs of production RTP/OSCMidi and direct UDP captures. All three
 RTP captures fail delivery validation; the one exact UDP capture reaches
 55.803 ms with ±2.766 ms clock-anchor uncertainty. These are actual-emission
 network timings, distinct from the planned-emission MIDI benchmark above.
+
+The December 6 measurements compare `88654db` and `4467467` on the same board.
+They include matched workloads, production delivery checks and systemd
+recovery. [December 6 acceptance measurements](#zero-2-w-refactor-acceptance--december-6-2026)
 
 ## Which boundary is measured?
 
@@ -60,6 +64,185 @@ In the October 18 local MIDI test, synthetic source → instrumented output
 averages 7.5080 ms with a p99 of 13.2153 ms at 20 ms per chord. The historical
 October long Wi-Fi test delivers 6,250/6,250 messages in order but reaches 97.34 ms. A shorter
 lossless test therefore does not prove bounded latency.
+
+## Zero 2 W refactor acceptance — December 6, 2026
+
+**Global acceptance is pending.** Both production delivery gates failed on
+`4467467`, and the Synthesia scenario remains untested. Whole-device electrical
+power and energy were unmeasured because no wattmeter was available.
+[Refactor verification plan](designs/refactor_plan.md#verification-plan)
+
+The local acquisition bundle `results-dtBQVk` contains the registered v2
+streams and handoff observations, `measurements.json`, the raw samples in
+`pi-acquisition.tar.gz`, the Windows request logs and `systemd-cycle.json`.
+The tables below were recomputed from those captures and samples.
+
+### Matched local workloads and Learning soak
+
+The Pi Zero 2 W Rev 1.0 ran Raspberry Pi OS Bookworm (armv7l), kernel
+`6.12.109+rpt-rpi-v7`, Python 3.11.2 and the `performance` governor. Short
+runs used runtime CPU 2, source CPU 3, nice −10, real PixelStrip DMA (195 LEDs,
+brightness setting 12), Fading at 8 ms, bulk upload and runtime diagnostics.
+Web and LCD were enabled. The canary and profiler were off.
+
+There were five interleaved pairs per short workload, each about 40 seconds.
+Idle sent no MIDI. Dense chords sent 52,000 events in 2,000 chords at 20 ms
+intervals. Mixed used a 100 events/s Poisson schedule (seed 1, 4,070 events),
+40 Windows HTTP requests per run and three LCD menu transitions. Both revisions
+processed and forwarded the complete local streams. The mixed workloads returned
+195/200 and 196/200 HTTP 200 responses respectively. Pair 6 replaced mixed pair
+5 because one Windows request log was missing. The raw archive retains pair 5.
+
+Both matched 30-minute soaks played *Für Elise* in Listen mode at 100% tempo
+over the same named ALSA source. Each sent and received 45,144 events and kept
+Learning running for all 1,801 samples. An earlier baseline soak is retained
+in the archive. The first candidate launch had no usable input because the
+resolver filtered the generic virtual port name. The matched pair used an
+explicit ALSA client name on both revisions.
+
+Each cell reads baseline → candidate. Short-run entries are medians across
+five runs. RSS is in MiB and shown as steady median / sampled peak. Steady
+samples start five seconds into the measured window. CPU seconds use the start
+and terminal samples. The short-run daemon figures describe background
+activity with the instrumented MIDI output.
+
+| Workload | Visualizer CPU (s) | rtpmidid CPU (s) | System CPU (%) | Visualizer RSS | rtpmidid RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Idle | 7.33 → 6.54 | 0.06 → 0.06 | 4.63 → 4.46 | 48.12 / 48.18 → 48.24 / 48.33 | 5.99 / 5.99 → 5.99 / 5.99 |
+| Dense chords | 37.74 → 37.15 | 0.10 → 0.10 | 25.27 → 25.95 | 49.48 / 50.65 → 49.86 / 51.07 | 5.99 / 5.99 → 5.99 / 5.99 |
+| Mixed web/LCD | 27.90 → 26.63 | 0.10 → 0.10 | 18.64 → 17.84 | 49.47 / 49.69 → 49.62 / 49.91 | 5.99 / 5.99 → 5.99 / 5.99 |
+| Learning, 30 min | 382.13 → 338.51 | 3.35 → 3.82 | 8.72 → 6.58 | 55.41 / 61.32 → 51.43 / 53.07 | 3.95 / 3.96 → 3.97 / 3.97 |
+
+Visualizer CPU fell in all 15 short pairs. The baseline CPU ranges were
+7.21–7.48 s (idle), 37.73–37.77 s (chords) and 27.77–28.11 s (mixed).
+The corresponding median reductions were 10.8%, 1.6% and 4.6%. Short-run RSS
+rose slightly in each workload. The single matched Learning pair used 11.4%
+less visualizer CPU and 7.2% less steady visualizer RSS. It used 0.47 s more
+daemon CPU.
+
+Queue columns show the largest depth and oldest-event age across queues in
+each run, then take the median across repeats for the short workloads.
+LED counts are deltas over the measured window.
+
+| Workload | Peak depth (events) | Peak oldest age (ms) | LED submissions | Completed hardware transfers |
+| --- | ---: | ---: | ---: | ---: |
+| Idle | 0 → 0 | 0 → 0 | 56 → 54 | 55 → 53 |
+| Dense chords | 51 → 34 | 29.08 → 23.19 | 4,514 → 4,700 | 3,645 → 3,716 |
+| Mixed web/LCD | 3 → 3 | 14.78 → 7.82 | 5,622 → 5,702 | 4,544 → 4,563 |
+| Learning, 30 min | 45,144 → 6 | 1,800,041 → 12.97 | 20,668 → 20,663 | 20,002 → 20,054 |
+
+The baseline retained all 45,144 inputs in the unused Listen queue. The
+candidate Listen queue stayed empty. Its six-event peak was in scheduled
+forwarding, and its 12.97 ms peak age was in live forwarding. In dense chords,
+the worst individual run maxima rose from 64 to 71 queued events and from
+34.13 to 47.42 ms. The median of the exact local runs' planned-emission-to-send
+p95 fell from 17.216 to 16.244 ms in chords and from 5.022 to 4.837 ms in
+mixed load. Mixed p99 rose from 7.395 to 7.989 ms.
+
+### RTP-MIDI and direct UDP delivery
+
+The OSCMidi 2.6.3 and direct UDP workloads used seed 1947. The source scheduled
+2,500 groups at 20 ms intervals, with press and release 5 ms apart and a six-note
+group every 400 ms. Each stream contained 6,250 events. The decoded MIDI
+workload sent one event every 20 ms, covering CC64, note-on and both release
+encodings over 16 channels (128 events). Windows LoopBe captured decoded MIDI
+before OSC conversion in separate attempts.
+
+| Production route | `88654db` exact / valid | `4467467` exact / valid |
+| --- | ---: | ---: |
+| RTP-MIDI → OSCMidi loopback | 0/3 | 0/3 |
+| RTP-MIDI → decoded MIDI | 1/3 | 1/3 |
+
+The ledger retains baseline OSC attempt 3 as `sender_open_failed` after the
+USB MIDI port disappeared. Attempt 4 replaced it after rebinding the input
+to a virtual ALSA source. Its direct UDP control and the control paired with
+attempt 3 both have their own results. The local MIDI send counter reached
+6,250 on every valid OSC attempt and 128 on every decoded MIDI attempt.
+
+The OSC output carries pitch and press/release state, with no source ordinal.
+The deficits below are exact by event identity counts. To place them in time,
+we paired repeated identities chronologically within each identity after
+interpolating the clock anchors, maximizing matches and breaking ties by
+the smallest absolute time difference. The search allowed the clock
+uncertainty plus 1 ms before emission and 150 ms after it. The inferred
+missing positions were unchanged when extending the upper bound to 600 ms.
+Times and spacing refer to the source schedule. Gap statistics measure the
+interval between consecutive OSC datagrams read by the Windows recorder.
+
+| Revision / OSC attempt | Received | Missing | First–last deficit (s) | Entire groups missing | Median spacing of affected groups (ms) | Most missing in 100 ms / 1 s | PC gap p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `88654db` / 1 | 5,862 | 388 | 0.460–49.865 | 182 | 180 | 10 / 26 | 36.374 / 116.492 |
+| `88654db` / 2 | 6,174 | 76 | 2.100–48.685 | 33 | 640 | 4 / 8 | 21.312 / 45.849 |
+| `88654db` / 4 | 6,136 | 114 | 0.000–49.185 | 56 | 660 | 4 / 10 | 27.568 / 56.056 |
+| `4467467` / 1 | 6,126 | 124 | 0.400–49.565 | 52 | 600 | 4 / 10 | 23.309 / 88.591 |
+| `4467467` / 2 | 6,206 | 44 | 0.000–49.485 | 20 | 1,520 | 4 / 6 | 20.895 / 55.206 |
+| `4467467` / 3 | 6,206 | 44 | 15.780–47.185 | 19 | 1,260 | 8 / 8 | 20.235 / 89.753 |
+
+The largest reference burst covered five consecutive one-note groups at
+43.460–43.545 s in attempt 1. Another 26 events were absent in a one-second
+window starting at 38.380 s. On candidate attempt 3, eight events were absent
+at 35.600–35.625 s. The median spacing between affected groups ranged from
+180 ms to 1.52 s across attempts, with no shared loss cadence established.
+Over the 50-second workload, the mean deficit ranged from 1.52 to 7.76
+events/s in the reference captures and 0.88 to 2.48 events/s in the candidate
+captures.
+
+Across all seven direct UDP controls, ordinals identify three missing
+datagrams and 25 duplicates. The omissions were in baseline attempts 1 and 3,
+at 1.305 s (one release) and 13.600 s (two simultaneous presses). Baseline
+attempts 1, 3 and 4 had 1, 4 and 17 duplicates. Candidate attempts 1 and 2
+had two and one duplicates, with all source ordinals present. First receipts
+were ordered on every control. Duplicate reads were 8.1–15.0 µs after
+their first read. Source datagram gaps had a p99 of about 15 ms. At the PC,
+p99 gaps were 17.926–21.385 ms, and one candidate control reached a 91.691 ms
+gap with all ordinals present.
+
+The decoded MIDI errors appeared before OSC conversion. Baseline attempt 1
+lacked a note-on at 0.820 s and CC64 on at 1.680 s, and acquired one extra
+CC64 off. Baseline attempt 2 lacked a note-on at 0.980 s and acquired two
+extra CC64 offs. Candidate attempt 2 lacked CC64 on at 1.760 s and
+acquired an extra CC64 off at about 1.024 s. Candidate attempt 3 acquired
+one extra CC64 off at about 1.825 s, with all 128 expected events present.
+The PC callback gaps across the decoded trials had medians of 19.939–20.193 ms
+and maxima of 31.716–41.479 ms.
+
+The handoff observation counts successful local MIDI sends. The first
+observed deficit is at the PC recorder. Pi RTP egress and PC RTP ingress
+lack packet timestamps and sequence counts, so the failing segment and
+its RTP packet intervals remain unknown.
+
+### Latency for exact network deliveries
+
+The capture validator found four exact deliveries with sufficient clock
+evidence. Times run from the Pi's actual send timestamp to the named PC
+recorder, using interpolated clock-offset midpoints. Values and clock-anchor
+uncertainty are in milliseconds. [Capture validator](../tools/plot_rtp_measurements.py)
+
+| Revision / attempt | PC boundary | Events | p50 | p95 | p99 | Max | Clock uncertainty |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `88654db` / UDP 2 | Direct UDP socket | 6,250 | 2.887 | 6.542 | 12.866 | 39.698 | ±2.673 |
+| `4467467` / UDP 3 | Direct UDP socket | 6,250 | 2.911 | 5.970 | 14.164 | 35.722 | ±2.806 |
+| `88654db` / MIDI 3 | Decoded MIDI callback | 128 | 4.531 | 6.533 | 10.122 | 16.138 | ±2.676 |
+| `4467467` / MIDI 1 | Decoded MIDI callback | 128 | 4.609 | 5.953 | 7.162 | 24.813 | ±2.552 |
+
+### Systemd installation and rollback
+
+A fresh application checkout with an independent venv started under systemd
+on the main SD's existing Bookworm OS. Settings, bootstrap hotspot credentials
+and the fresh SQLite database had mode `0600`. The fresh application passed
+song rename and profile checks. HTTP and WebSocket reconnected, and a foreign
+browser origin was refused. First boot of a fresh OS image remains untested.
+
+On copies of both the system-Python and venv installations, HTTP profile and
+settings mutations returned 503 and LCD settings and recording writes were
+blocked during validation. An induced activation failure restored all 43
+manifest entries and verified the SQLite data before the prior service
+restarted. A later compatible downgrade to `560d7d5` preserved the completed
+rename, score and practice tempo. The refused downgrade to `88654db` left
+the revision and its 43-entry snapshot intact. Twenty-two targeted Linux
+recovery tests passed. The restored production installation's 18 song files
+and two XML files matched the backup, and the live profile database passed
+SQLite integrity checks. [Installation and recovery procedure](manual_installation.md#diagnostics-and-updates)
 
 ## LED transmission — September 23, 2026
 
